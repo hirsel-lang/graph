@@ -1,0 +1,81 @@
+# Hirsel graph
+
+`hirsel.ai/graph@1` provides deterministic algorithms on directed and undirected
+multigraphs. Version 1.0.0 requires Hirsel 0.5.0 or later and toolchain `std@1`.
+All exports are pure. The package and its tests require no grants.
+
+## Example
+
+With the package bound as `graph`, the cheapest route can differ from the
+fewest-hop route.
+
+```hirsel
+let edges: List[graph.Edge] = [
+    graph.Edge(from: 0, to: 2, weight: 9),
+    graph.Edge(from: 0, to: 1, weight: 2),
+    graph.Edge(from: 1, to: 2, weight: 3),
+]
+let limits = graph.Limits(max_vertices: 4, max_arcs: 3)
+let Ok(g) = graph.build(4, Directed, edges, limits) else {
+    return Error(Exit(status: 1))
+}
+```
+
+From 0 to 2, `graph.shortest_path_bfs` returns the single hop `[0, 2]`.
+`graph.dijkstra` returns `[0, 1, 2]` at cost 5. Vertex 3 is isolated.
+See the [executable example](examples/consumer/main.hirsel).
+
+## API
+
+`graph.build(n, direction, edges, limits)` validates vertex IDs in `0 .. n`
+and builds an immutable `Graph` in compressed sparse row (CSR) form.
+An `Edge` has three `u64` fields, `from`, `to` and `weight`. Use weight 1
+for unweighted graphs. Each directed edge or self-loop uses one stored arc.
+An undirected edge between different vertices uses two. Parallel edges
+retain their multiplicity. Input order has no effect on results.
+
+| Operation | Contract |
+|---|---|
+| `vertex_count(g)`, `arc_count(g)` | Number of vertices and stored arcs respectively. |
+| `neighbors(g, v)` | Borrowed outgoing row sorted by destination, then weight. |
+| `reachable(g, s, t)` | Includes the zero-hop path from a vertex to itself. |
+| `topological_order(g)` | Kahn's algorithm always removes the smallest ready index. Returns the lexicographically least order, `Cycle` or `RequiresDirected`. |
+| `has_cycle(g)` | Counts loops in either direction mode and parallel edges in undirected graphs. |
+| `strongly_connected(g)` | Iterative Tarjan. `Components.of[v]` gives a dense ID below `count`. Cross-component arcs point from higher to lower IDs. |
+| `condensation(g)` | Returns `components` and a directed `dag`. Each distinct component pair retains only its minimum crossing weight. Internal edges disappear. |
+| `connected_components(g)` | Weak connectivity, ignoring orientation. IDs follow the least member of each component. |
+| `shortest_path_bfs(g, s, t)` | Minimum hop count, with lexicographically first vertex sequence on ties. |
+| `dijkstra(g, s, t)` | Minimum sum of unsigned weights. Settles ties by vertex ID and keeps the first equal-cost predecessor. |
+| `transitive_closure(g, max_cells)` | Reflexive boolean matrix indexed by source and target. Refuses with `CellLimit` before allocation if n² exceeds the budget. |
+
+Both shortest-path functions return `Ok(Some(Path))` with `cost` and
+`vertices` including both endpoints, or `Ok(None)` for unreachable targets.
+Dijkstra accepts the full `u64` range and reports `DistanceOverflow` only
+when every route to a reachable target exceeds that range.
+
+## Bounds
+
+Choose `max_vertices` and `max_arcs` to fit the caller's memory budget.
+Construction refuses excess sizes with `VertexLimit` or `ArcLimit`.
+Bad endpoints and query indices return `InvalidVertex(id)`.
+The CSR build sorts the arcs and uses linear storage. BFS, union-find and
+iterative Tarjan use linear vertex scratch space. Kahn uses a min-heap of
+ready vertices. Dijkstra can queue one entry per successful relaxation.
+Closure runs a BFS per vertex and stores n² booleans. The caller's Hirsel
+root limit still applies to all allocations.
+
+## Verification
+
+```sh
+hirsel fmt --check .
+hirsel check .
+hirsel test . --rerun --test-timeout 180
+hirsel pack . --output graph.hpkg
+tools/check-packed
+```
+
+The [laws](laws/graph_laws.hirsel) include a 50,000-vertex chain and ring,
+all 512 directed graphs on three vertices, and weighted paths at the integer
+boundary. The [packed check](tools/check-packed) runs a downstream consumer
+against the archive and audits its authority. [CI](.github/workflows/laws.yml)
+runs the laws on Cranelift and LLVM.

@@ -1,0 +1,26 @@
+pub fn main() -> Result[(), Exit] {
+    let edges: List[
+        graph.Edge,
+    ] = [
+        graph.Edge(from: 0, to: 2, weight: 9),
+        graph.Edge(from: 0, to: 1, weight: 2),
+        graph.Edge(from: 1, to: 2, weight: 3),
+    ]
+    let limits = graph.Limits(max_vertices: 4, max_arcs: 3)
+    let Ok(g) = graph.build(4, Directed, edges, limits) else {
+        return Error(Exit(status: 1))
+    }
+    if graph.topological_order(g) != Ok([0, 1, 2, 3]) {
+        return Error(Exit(status: 2))
+    }
+    if graph.dijkstra(g, 0, 2) != Ok(Some(graph.Path(cost: 5, vertices: [0, 1, 2]))) {
+        return Error(Exit(status: 3))
+    }
+    if graph.shortest_path_bfs(g, 0, 2) != Ok(Some(graph.Path(cost: 1, vertices: [0, 2]))) {
+        return Error(Exit(status: 4))
+    }
+    if graph.reachable(g, 0, 3) != Ok(false) {
+        return Error(Exit(status: 5))
+    }
+    Ok(())
+}

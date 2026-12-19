@@ -1,0 +1,2 @@
+Graph law fixtures adapted from petgraph v0.8.3 (tests/graph.rs and
+src/algo/dijkstra.rs) are covered by the MIT license in laws/PETGRAPH-LICENSE.

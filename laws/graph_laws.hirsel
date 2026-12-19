@@ -1,0 +1,384 @@
+@test
+fn empty_graph() -> Result[(), String] {
+    let Ok(g) = graph.build(0, Directed, [], graph.Limits(max_vertices: 0, max_arcs: 0)) else {
+        return Error("empty graph refused")
+    }
+    if graph.topological_order(g) != Ok([]) || graph.strongly_connected(g).of != [] {
+        return Error("empty graph has vertices")
+    }
+    Ok(())
+}
+
+fn e(from: u64, to: u64) -> graph.Edge {
+    graph.Edge(from, to, weight: 1)
+}
+
+fn w(from: u64, to: u64, weight: u64) -> graph.Edge {
+    graph.Edge(from, to, weight)
+}
+
+fn fixture(n: u64, direction: graph.Direction, edges: List[graph.Edge]) -> graph.Graph {
+    let Ok(
+        take g,
+    ) = graph.build(
+        n,
+        direction,
+        edges,
+        graph.Limits(max_vertices: n, max_arcs: 2 * list.len(edges)),
+    ) else {
+        fail("valid graph refused")
+    }
+    take g
+}
+
+fn dag_edges() -> List[graph.Edge] {
+    [
+        w(0, 1, 7),
+        w(0, 3, 5),
+        w(3, 1, 9),
+        w(1, 2, 8),
+        w(1, 4, 7),
+        w(2, 4, 5),
+        w(3, 4, 15),
+        w(3, 5, 6),
+        w(5, 4, 8),
+        w(5, 6, 11),
+        w(4, 6, 9),
+        e(7, 8),
+        w(7, 9, 3),
+        e(8, 9),
+    ]
+}
+
+@test
+fn kahn_always_takes_the_smallest_ready_index() -> Result[(), String] {
+    let mut edges = dag_edges()
+    let g = fixture(10, Directed, edges)
+    if graph.has_cycle(g) || graph.topological_order(g) != Ok([0, 3, 1, 2, 5, 4, 6, 7, 8, 9]) {
+        return Error("newly ready vertices must compete with the whole frontier")
+    }
+    list.push(mut edges, w(6, 4, 0))
+    let cyclic = fixture(10, Directed, edges)
+    if !graph.has_cycle(cyclic) || graph.topological_order(cyclic) != Error(Cycle) {
+        return Error("back edge must invalidate the order")
+    }
+    Ok(())
+}
+
+@test
+fn every_arc_is_reachable_but_islands_are_separate() -> Result[(), String] {
+    let mut edges = dag_edges()
+    list.push(mut edges, e(8, 7))
+    list.push(mut edges, e(1, 0))
+    let g = fixture(10, Directed, edges)
+    for edge in edges {
+        if graph.reachable(g, edge.from, edge.to) != Ok(true) {
+            return Error("missing direct route")
+        }
+    }
+    if graph.reachable(g, 2, 2) != Ok(true)
+        || graph.reachable(g, 0, 6) != Ok(true)
+        || graph.reachable(g, 0, 7) != Ok(false)
+        || graph.reachable(g, 7, 0) != Ok(false) {
+        return Error("reachability across components")
+    }
+    Ok(())
+}
+
+fn triples() -> List[graph.Edge] {
+    [
+        e(6, 0),
+        e(0, 3),
+        e(3, 6),
+        e(8, 6),
+        e(8, 2),
+        e(2, 5),
+        e(5, 8),
+        e(7, 5),
+        e(1, 7),
+        e(7, 4),
+        e(4, 1),
+    ]
+}
+
+@test
+fn tarjan_emits_sinks_first_and_condenses_parallel_crossings() -> Result[(), String] {
+    let mut edges = triples()
+    let expected = graph.Components(count: 3, of: [0, 2, 1, 0, 2, 1, 0, 2, 1])
+    if graph.strongly_connected(fixture(9, Directed, edges)) != expected {
+        return Error("three interlinked cycles")
+    }
+    list.push(mut edges, w(2, 3, 0))
+    list.push(mut edges, w(8, 6, 8))
+    let result = graph.condensation(fixture(9, Directed, edges))
+    if result.components != expected
+        || graph.vertex_count(result.dag) != 3
+        || graph.arc_count(result.dag) != 2
+        || graph.topological_order(result.dag) != Ok([2, 1, 0]) {
+        return Error("condensation must be a simple DAG")
+    }
+    let Ok(row) = graph.neighbors(result.dag, 1) else {
+        return Error("missing component")
+    }
+    if row != [w(1, 0, 0)]
+        || graph.dijkstra(result.dag, 2, 0) != Ok(Some(graph.Path(cost: 1, vertices: [2, 1, 0]))) {
+        return Error("wrong crossing weight")
+    }
+    Ok(())
+}
+
+@test
+fn weak_components_include_isolated_vertices_and_reverse_arcs() -> Result[(), String] {
+    let mut edges = triples()
+    let isolated = graph.connected_components(fixture(11, Directed, edges))
+    if isolated != graph.Components(count: 3, of: [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2]) {
+        return Error("isolated vertices must be singletons")
+    }
+    list.push(mut edges, e(10, 9))
+    let expected = graph.Components(count: 2, of: [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1])
+    if graph.connected_components(fixture(11, Directed, edges)) != expected
+        || graph.connected_components(fixture(11, Undirected, edges)) != expected {
+        return Error("weak connectivity depends on orientation")
+    }
+    Ok(())
+}
+
+@test
+fn undirected_tarjan_after_removing_bridge() -> Result[(), String] {
+    let mut edges = triples()
+    let _ = list.swap_remove(mut edges, 3)
+    let g = fixture(9, Undirected, edges)
+    let expected = graph.Components(count: 2, of: [0, 1, 1, 0, 1, 1, 0, 1, 1])
+    if graph.strongly_connected(g) != expected || graph.connected_components(g) != expected {
+        return Error("undirected SCCs must equal the two remaining components")
+    }
+    Ok(())
+}
+
+@test
+fn diamond_and_edges_into_finished_components() -> Result[(), String] {
+    let edges: List[graph.Edge] = [e(3, 2), e(3, 1), e(2, 0), e(1, 0)]
+    let g = fixture(4, Directed, edges)
+    let singles = graph.Components(count: 4, of: [0, 1, 2, 3])
+    if graph.strongly_connected(g) != singles || graph.topological_order(g) != Ok([3, 1, 2, 0]) {
+        return Error("diamond merged distinct components")
+    }
+    let loops = fixture(4, Directed, [e(0, 0), e(1, 0), e(2, 0), e(2, 1), e(2, 2)])
+    if graph.strongly_connected(loops) != singles
+        || !graph.has_cycle(loops)
+        || graph.topological_order(loops) != Error(Cycle) {
+        return Error("self-loops change cyclicity but preserve singleton SCCs")
+    }
+    Ok(())
+}
+
+@test
+fn deep_chain_then_back_edge() -> Result[(), String] {
+    let n = 50000u64
+    let mut edges: List[graph.Edge] = list.with_capacity(n)
+    for v in 1 .. n {
+        list.push(mut edges, e(v - 1, v))
+    }
+    let path = graph.strongly_connected(fixture(n, Directed, edges))
+    for v in 0 .. n {
+        if path.of[v] != n - 1 - v {
+            return Error("deep chain did not unwind in reverse order")
+        }
+    }
+    list.push(mut edges, e(n - 1, 0))
+    let ring = graph.strongly_connected(fixture(n, Directed, edges))
+    for id in ring.of {
+        if id != 0 {
+            return Error("deep low link did not reach the root")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn parallel_arcs_and_undirected_cycles() -> Result[(), String] {
+    let tree = fixture(3, Undirected, [e(1, 0), e(2, 1)])
+    if graph.has_cycle(tree)
+        || graph.topological_order(tree) != Error(RequiresDirected)
+        || graph.shortest_path_bfs(tree, 0, 2)
+            != Ok(Some(graph.Path(cost: 2, vertices: [0, 1, 2]))) {
+        return Error("reverse arcs must support traversal without creating a cycle")
+    }
+    if !graph.has_cycle(fixture(1, Undirected, [e(0, 0)]))
+        || !graph.has_cycle(fixture(2, Undirected, [e(0, 1), e(1, 0)]))
+        || !graph.has_cycle(fixture(3, Undirected, [e(0, 1), e(1, 2), e(2, 0)])) {
+        return Error("undirected cycle missed")
+    }
+    let g = fixture(3, Directed, [w(0, 1, 9), e(0, 2), e(0, 1), e(0, 1)])
+    let Ok(row) = graph.neighbors(g, 0) else {
+        return Error("first row refused")
+    }
+    if row != [e(0, 1), e(0, 1), w(0, 1, 9), e(0, 2)]
+        || graph.topological_order(g) != Ok([0, 1, 2])
+        || graph.has_cycle(g) {
+        return Error("parallel arcs must be preserved and discharged separately")
+    }
+    Ok(())
+}
+
+@test
+fn shortest_paths_are_stable_under_edge_permutations() -> Result[(), String] {
+    let mut edges: List[graph.Edge] = [e(0, 2), e(2, 3), e(1, 3), e(0, 1)]
+    let expected = graph.Path(cost: 2, vertices: [0, 1, 3])
+    for _ in 0u64 .. 2 {
+        let g = fixture(4, Directed, edges)
+        if graph.shortest_path_bfs(g, 0, 3) != Ok(Some(clone(expected)))
+            || graph.dijkstra(g, 0, 3) != Ok(Some(clone(expected))) {
+            return Error("diamond ties depend on input order")
+        }
+        list.reverse(mut edges)
+    }
+    Ok(())
+}
+
+@test
+fn unit_weight_distances_and_unreachable_target() -> Result[(), String] {
+    let g = fixture(
+        9,
+        Directed,
+        [e(0, 1), e(1, 2), e(2, 3), e(3, 0), e(4, 5), e(1, 4), e(5, 6), e(6, 7), e(7, 4)],
+    )
+    let distances: List[u64] = [3, 0, 1, 2, 1, 2, 3, 4]
+    for v in 0 .. list.len(distances) {
+        let Ok(Some(path)) = graph.dijkstra(g, 1, v) else {
+            return Error("missing route")
+        }
+        if path.cost != distances[v]
+            || path.vertices[0] != 1
+            || path.vertices[path.cost] != v
+            || graph.shortest_path_bfs(g, 1, v) != Ok(Some(path)) {
+            return Error("wrong unit distance or reconstructed path")
+        }
+    }
+    if graph.dijkstra(g, 1, 8) != Ok(None) || graph.shortest_path_bfs(g, 1, 8) != Ok(None) {
+        return Error("invented a route to an isolated vertex")
+    }
+    Ok(())
+}
+
+@test
+fn zero_cost_cycles_and_improved_distances() -> Result[(), String] {
+    let g = fixture(
+        5,
+        Directed,
+        [
+            w(0, 1, 8),
+            w(0, 2, 2),
+            w(2, 1, 0),
+            w(1, 2, 0),
+            w(1, 3, 7),
+            w(1, 3, 2),
+            w(0, 3, 9),
+            w(3, 4, 6),
+        ],
+    )
+    if graph.dijkstra(g, 0, 4) != Ok(Some(graph.Path(cost: 10, vertices: [0, 2, 1, 3, 4])))
+        || graph.shortest_path_bfs(g, 0, 4) != Ok(Some(graph.Path(cost: 2, vertices: [0, 3, 4]))) {
+        return Error("minimum cost differs from minimum hops")
+    }
+    Ok(())
+}
+
+const MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@test
+fn overflow_only_refuses_an_unrepresentable_optimum() -> Result[(), String] {
+    let g = fixture(4, Directed, [w(0, 1, MAX), e(1, 2)])
+    if graph.dijkstra(g, 0, 1) != Ok(Some(graph.Path(cost: MAX, vertices: [0, 1])))
+        || graph.dijkstra(g, 0, 2) != Error(DistanceOverflow)
+        || graph.dijkstra(g, 0, 3) != Ok(None) {
+        return Error("maximum, overflow and unreachable are distinct")
+    }
+    let detour = fixture(4, Directed, [w(0, 1, MAX - 1), w(1, 3, 2), w(0, 2, MAX), w(2, 3, 0)])
+    if graph.dijkstra(detour, 0, 3) != Ok(Some(graph.Path(cost: MAX, vertices: [0, 2, 3]))) {
+        return Error("overflowing detour hid a representable path")
+    }
+    Ok(())
+}
+
+@test
+fn invalid_vertices_and_resource_limits() -> Result[(), String] {
+    let limits = graph.Limits(max_vertices: 2, max_arcs: 1)
+    let Error(VertexLimit) = graph.build(MAX, Directed, [], limits) else {
+        return Error("vertex capacity")
+    }
+    let Error(ArcLimit) = graph.build(2, Directed, [e(0, 1), e(0, 1)], limits) else {
+        return Error("parallel arc capacity")
+    }
+    let Error(ArcLimit) = graph.build(2, Undirected, [e(0, 1)], limits) else {
+        return Error("reverse arc capacity")
+    }
+    let Error(InvalidVertex(2)) = graph.build(2, Directed, [e(2, 0)], limits) else {
+        return Error("source endpoint")
+    }
+    let Error(InvalidVertex(MAX)) = graph.build(2, Directed, [e(0, MAX)], limits) else {
+        return Error("target endpoint")
+    }
+    let Ok(g) = graph.build(2, Undirected, [e(1, 1)], limits) else {
+        return Error("self-loop should fit in one arc")
+    }
+    let Error(InvalidVertex(2)) = graph.neighbors(g, 2) else {
+        return Error("invalid adjacency row")
+    }
+    if graph.reachable(g, MAX, 1) != Error(InvalidVertex(MAX))
+        || graph.shortest_path_bfs(g, 1, 2) != Error(InvalidVertex(2))
+        || graph.dijkstra(g, 2, 2) != Error(InvalidVertex(2))
+        || graph.transitive_closure(g, 3) != Error(CellLimit)
+        || graph.transitive_closure(g, 4) != Ok([[true, false], [false, true]]) {
+        return Error("query bounds or exact closure budget")
+    }
+    Ok(())
+}
+
+fn arc(mask: u64, a: u64, b: u64) -> bool {
+    mask >> (3 * a + b) & 1 == 1
+}
+
+fn route(mask: u64, a: u64, b: u64) -> bool {
+    if a == b || arc(mask, a, b) {
+        return true
+    }
+    let other = 3 - a - b
+    arc(mask, a, other) && arc(mask, other, b)
+}
+
+@test
+fn all_directed_graphs_on_three_vertices() -> Result[(), String] {
+    for mask in 0u64 .. 512 {
+        let mut edges: List[graph.Edge] = list.new()
+        let mut cyclic = false
+        for a in 0u64 .. 3 {
+            for b in 0u64 .. 3 {
+                if arc(mask, a, b) {
+                    list.push(mut edges, e(a, b))
+                    cyclic = cyclic || route(mask, b, a)
+                }
+            }
+        }
+        let g = fixture(3, Directed, edges)
+        let Ok(matrix) = graph.transitive_closure(g, 9) else {
+            return Error("closure refused")
+        }
+        let ids = graph.strongly_connected(g)
+        if graph.has_cycle(g) != cyclic {
+            return Error("cycle disagrees with a return path")
+        }
+        for a in 0u64 .. 3 {
+            for b in 0u64 .. 3 {
+                let forward = route(mask, a, b)
+                let back = route(mask, b, a)
+                if matrix[a][b] != forward
+                    || (ids.of[a] == ids.of[b]) != (forward && back)
+                    || forward && !back && ids.of[a] <= ids.of[b] {
+                    return Error("closure or Tarjan disagrees with paths of length at most two")
+                }
+            }
+        }
+    }
+    Ok(())
+}
