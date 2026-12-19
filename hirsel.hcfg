@@ -1,14 +1,14 @@
 pkg_v1.Package(
     name: "hirsel.ai/graph",
-    version: "1.0.0",
+    version: "1.1.0",
     min_hirsel: "0.5.0",
     description: Some("Bounded deterministic directed and undirected graph algorithms."),
     topics: Some(["graph", "algorithms", "topological-sort", "scc", "shortest-path"]),
     charge: ChargeV1,
-    sources: [("graph.hirsel", "graph")],
+    sources: [("graph.hirsel", "graph"), ("union_find.hirsel", "union_find")],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
     tests: Some(Tests(
-        sources: [("laws/graph_laws.hirsel", "graph_laws")],
+        sources: [("laws/graph_laws.hirsel", "graph_laws"), ("laws/union_find_laws.hirsel", "union_find_laws")],
         root_limit: Some(268435456),
         grants: [],
         runs: [],

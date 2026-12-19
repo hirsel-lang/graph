@@ -1,0 +1,93 @@
+@test
+fn invalid_ids_never_join_or_alias() -> Result[(), String] {
+    let mut sets = union_find.new(0)
+    assert(union_find.component_count(sets) == 0)
+    assert(union_find.find(mut sets, 0) == None)
+    assert(union_find.union(mut sets, 0, 0) == None)
+    assert(union_find.connected(mut sets, 0, 0) == None)
+    assert(union_find.add_node(mut sets) == 0)
+    assert(union_find.add_node(mut sets) == 1)
+    let invalid: List[u64] = [2, 0xffffffffffffffff]
+    for v in invalid {
+        assert(union_find.find(mut sets, v) == None)
+        assert(union_find.component_size(mut sets, v) == None)
+        assert(union_find.connected(mut sets, v, 1) == None)
+        assert(union_find.connected(mut sets, 0, v) == None)
+        assert(union_find.union(mut sets, 0, v) == None)
+        assert(union_find.union(mut sets, v, 1) == None)
+    }
+    assert(union_find.component_count(sets) == 2)
+    assert(union_find.connected(mut sets, 0, 1) == Some(false))
+    Ok(())
+}
+
+@test
+fn balanced_merges_and_growth() -> Result[(), String] {
+    let mut sets = union_find.new(64)
+    let mut step = 1u64
+    while step < 64 {
+        let mut i = 0u64
+        while i < 64 {
+            assert(union_find.union(mut sets, i, i + step) == Some(true))
+            assert(union_find.component_size(mut sets, i + step) == Some(2 * step))
+            i += 2 * step
+        }
+        step *= 2
+        assert(union_find.component_count(sets) == 64 / step)
+    }
+    let r = union_find.find(mut sets, 63)
+    assert(r != None)
+    for i in 0u64 .. 64 {
+        assert(union_find.find(mut sets, i) == r)
+        assert(union_find.union(mut sets, i, 63) == Some(false))
+    }
+    assert(union_find.add_node(mut sets) == 64)
+    assert(union_find.len(sets) == 65)
+    assert(union_find.component_size(mut sets, 64) == Some(1))
+    assert(union_find.component_count(sets) == 2)
+    assert(union_find.union(mut sets, 64, 63) == Some(true))
+    assert(union_find.find(mut sets, 64) == r)
+    assert(union_find.component_size(mut sets, 0) == Some(65))
+    Ok(())
+}
+
+// Recolour a whole class on each merge. Equality of colours is an independent
+// equivalence relation, including for reversed pairs, self-pairs and triples.
+@test
+fn every_pair_matches_flat_partition_after_each_merge() -> Result[(), String] {
+    let mut labels: List[u64] = [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    let mut sets = union_find.new(list.len(labels))
+    let pairs: List[
+        (u64, u64),
+    ] = [(4, 4), (1, 3), (7, 5), (5, 4), (3, 7), (4, 1), (8, 2), (0, 6), (2, 6), (4, 0)]
+    for (a, b) in pairs {
+        let old = labels[a]
+        let target = labels[b]
+        assert(union_find.union(mut sets, a, b) == Some(old != target))
+        for i in 0 .. list.len(labels) {
+            if labels[i] == old {
+                labels[i] = target
+            }
+        }
+        let mut count = 0u64
+        for i in 0 .. list.len(labels) {
+            if labels[i] == i {
+                count += 1
+            }
+            let mut size = 0u64
+            let root = union_find.find(mut sets, i)
+            assert(root != None)
+            for j in 0 .. list.len(labels) {
+                let same = labels[i] == labels[j]
+                assert(union_find.connected(mut sets, i, j) == Some(same))
+                assert((union_find.find(mut sets, j) == root) == same)
+                if same {
+                    size += 1
+                }
+            }
+            assert(union_find.component_size(mut sets, i) == Some(size))
+        }
+        assert(union_find.component_count(sets) == count)
+    }
+    Ok(())
+}

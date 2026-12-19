@@ -228,38 +228,19 @@ pub fn condensation(g: Graph) -> Condensation {
     Condensation(components: take components, dag: take dag)
 }
 
-fn root_of(mut parent: List[u64], v: u64) -> u64 {
-    let mut at = v
-    while parent[at] != at {
-        parent[at] = parent[parent[at]]
-        at = parent[at]
-    }
-    at
-}
-
 fn forest(g: Graph) -> (Components, bool) {
     let n = vertex_count(g)
-    let mut parent: List[u64] = list.with_capacity(n)
-    for v in 0 .. n {
-        list.push(mut parent, v)
-    }
-    let mut size: List[u64] = list.new()
-    list.fill(mut size, n, 1)
+    let mut sets = union_find.new(n)
     let mut cycle = false
     for edge in g.arcs {
         if g.direction == Undirected && edge.from > edge.to {
             continue
         }
-        let a = root_of(mut parent, edge.from)
-        let b = root_of(mut parent, edge.to)
-        if a == b {
+        let Some(merged) = union_find.union(mut sets, edge.from, edge.to) else {
+            fail("graph contains an invalid vertex")
+        }
+        if !merged {
             cycle = true
-        } else if size[a] < size[b] {
-            parent[a] = b
-            size[b] += size[a]
-        } else {
-            parent[b] = a
-            size[a] += size[b]
         }
     }
     let mut label: List[u64] = list.new()
@@ -267,7 +248,9 @@ fn forest(g: Graph) -> (Components, bool) {
     let mut ids: List[u64] = list.with_capacity(n)
     let mut count = 0u64
     for v in 0 .. n {
-        let root = root_of(mut parent, v)
+        let Some(root) = union_find.find(mut sets, v) else {
+            fail("missing vertex in forest")
+        }
         if label[root] == n {
             label[root] = count
             count += 1

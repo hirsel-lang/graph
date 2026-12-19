@@ -1,7 +1,7 @@
 # Hirsel graph
 
 `hirsel.ai/graph@1` provides deterministic algorithms on directed and undirected
-multigraphs. Version 1.0.0 requires Hirsel 0.5.0 or later and toolchain `std@1`.
+multigraphs. Version 1.1.0 requires Hirsel 0.5.0 or later and toolchain `std@1`.
 All exports are pure. The package and its tests require no grants.
 
 ## Example
@@ -52,6 +52,16 @@ Both shortest-path functions return `Ok(Some(Path))` with `cost` and
 `vertices` including both endpoints, or `Ok(None)` for unreachable targets.
 Dijkstra accepts the full `u64` range and reports `DistanceOverflow` only
 when every route to a reachable target exceeds that range.
+
+## Incremental connectivity
+
+Use `graph.union_find.new(n)` to start with n singletons. `add_node(mut sets)`
+returns the next zero-based ID. `len` counts nodes and `component_count` counts
+disjoint sets. `union(mut sets, a, b)` returns `Some(true)` on a merge and
+`Some(false)` when the nodes already belong to the same set. `find`, `connected`
+and `component_size` also take mutable sets for path compression. All four
+operations return `None` for any invalid ID. Representatives can change on
+merges. Union by size and path compression give amortized O(α(n)) operations.
 
 ## Bounds
 

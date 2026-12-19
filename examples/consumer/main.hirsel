@@ -22,5 +22,15 @@ pub fn main() -> Result[(), Exit] {
     if graph.reachable(g, 0, 3) != Ok(false) {
         return Error(Exit(status: 5))
     }
+    let mut sets = graph.union_find.new(3)
+    for edge in edges {
+        let _ = graph.union_find.union(mut sets, edge.from, edge.to)
+    }
+    let island = graph.union_find.add_node(mut sets)
+    if graph.union_find.component_count(sets) != graph.connected_components(g).count
+        || graph.union_find.component_size(mut sets, 2) != Some(3)
+        || graph.union_find.connected(mut sets, 0, island) != Some(false) {
+        return Error(Exit(status: 6))
+    }
     Ok(())
 }

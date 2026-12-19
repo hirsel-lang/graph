@@ -1,0 +1,96 @@
+//! Growing disjoint sets over dense zero-based IDs. Queries compress paths.
+//! Invalid IDs return None before any mutation, including path compression.
+
+pub opaque type UnionFind {
+    parent: List[u64],
+    size: List[u64],
+    count: u64,
+}
+
+/// Start with n singleton sets.
+pub fn new(n: u64) -> UnionFind {
+    let mut parent: List[u64] = list.with_capacity(n)
+    for v in 0 .. n {
+        list.push(mut parent, v)
+    }
+    let mut size: List[u64] = list.with_capacity(n)
+    list.fill(mut size, n, 1)
+    UnionFind(parent: take parent, size: take size, count: n)
+}
+
+pub fn len(sets: UnionFind) -> u64 noalloc {
+    list.len(sets.parent)
+}
+
+pub fn component_count(sets: UnionFind) -> u64 noalloc {
+    sets.count
+}
+
+/// Append a singleton and return its permanent ID.
+pub fn add_node(mut sets: UnionFind) -> u64 {
+    let id = len(sets)
+    list.reserve(mut sets.parent, 1)
+    list.reserve(mut sets.size, 1)
+    list.push(mut sets.parent, id)
+    list.push(mut sets.size, 1)
+    sets.count += 1
+    id
+}
+
+fn root(mut sets: UnionFind, v: u64) -> u64 {
+    let mut r = v
+    while sets.parent[r] != r {
+        r = sets.parent[r]
+    }
+    let mut at = v
+    while sets.parent[at] != r {
+        let next = sets.parent[at]
+        sets.parent[at] = r
+        at = next
+    }
+    r
+}
+
+/// The current representative may change after a successful union.
+pub fn find(mut sets: UnionFind, v: u64) -> Option[u64] {
+    if v >= len(sets) {
+        return None
+    }
+    Some(root(mut sets, v))
+}
+
+pub fn component_size(mut sets: UnionFind, v: u64) -> Option[u64] {
+    let Some(r) = find(mut sets, v) else {
+        return None
+    }
+    Some(sets.size[r])
+}
+
+pub fn connected(mut sets: UnionFind, a: u64, b: u64) -> Option[bool] {
+    if a >= len(sets) || b >= len(sets) {
+        return None
+    }
+    let x = root(mut sets, a)
+    Some(x == root(mut sets, b))
+}
+
+/// Attach the smaller tree to the larger one. Some(false) means already joined.
+pub fn union(mut sets: UnionFind, a: u64, b: u64) -> Option[bool] {
+    if a >= len(sets) || b >= len(sets) {
+        return None
+    }
+    let x = root(mut sets, a)
+    let y = root(mut sets, b)
+    if x == y {
+        return Some(false)
+    }
+    let (large, small) = if sets.size[x] < sets.size[y] {
+        (y, x)
+    } else {
+        (x, y)
+    }
+    sets.parent[small] = large
+    sets.size[large] += sets.size[small]
+    sets.count -= 1
+    Some(true)
+}
