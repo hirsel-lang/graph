@@ -81,11 +81,9 @@ hirsel fmt --check .
 hirsel check .
 hirsel test . --rerun --test-timeout 180
 hirsel pack . --output graph.hpkg
-tools/check-packed
 ```
 
 The [laws](laws/graph_laws.hirsel) include a 50,000-vertex chain and ring,
 all 512 directed graphs on three vertices, and weighted paths at the integer
-boundary. The [packed check](tools/check-packed) runs a downstream consumer
-against the archive and audits its authority. [CI](.github/workflows/laws.yml)
-runs the laws on Cranelift and LLVM.
+boundary. [CI](.github/workflows/laws.yml)
+runs the laws on Direct.
