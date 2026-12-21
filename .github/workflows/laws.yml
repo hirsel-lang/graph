@@ -17,6 +17,9 @@ jobs:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@27f46e447df4de5ff3bb2d15158bbc16a187ea60
     with:
       floors: '{".": 18}'
+      required: |-
+        hirsel.ai/graph@1/graph_laws/all_directed_graphs_on_three_vertices
+        hirsel.ai/graph@1/union_find_laws/every_pair_matches_flat_partition_after_each_merge
 
   consumer:
     name: packed consumer
