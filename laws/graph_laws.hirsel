@@ -316,7 +316,10 @@ fn invalid_vertices_and_resource_limits() -> Result[(), String] {
     let Error(InvalidVertex(2)) = graph.build(2, Directed, [e(2, 0)], limits) else {
         return Error("source endpoint")
     }
-    let Error(InvalidVertex(MAX)) = graph.build(2, Directed, [e(0, MAX)], limits) else {
+    let Error(InvalidVertex(target)) = graph.build(2, Directed, [e(0, MAX)], limits) else {
+        return Error("target endpoint")
+    }
+    if target != MAX {
         return Error("target endpoint")
     }
     let Ok(g) = graph.build(2, Undirected, [e(1, 1)], limits) else {
