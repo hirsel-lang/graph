@@ -79,7 +79,7 @@ root limit still applies to all allocations.
 ```sh
 hirsel fmt --check .
 hirsel check .
-hirsel test . --rerun --test-timeout 180
+hirsel test . --all --rerun --test-timeout 180
 hirsel pack . --output graph.hpkg
 ```
 
