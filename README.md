@@ -86,4 +86,4 @@ hirsel pack . --output graph.hpkg
 The [laws](laws/graph_laws.hirsel) include a 50,000-vertex chain and ring,
 all 512 directed graphs on three vertices, and weighted paths at the integer
 boundary. [CI](.github/workflows/laws.yml)
-runs the laws on Direct.
+runs the laws.
