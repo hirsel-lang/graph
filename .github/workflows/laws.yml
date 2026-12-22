@@ -18,7 +18,23 @@ jobs:
     with:
       floors: '{".": 18}'
       required: |-
+        hirsel.ai/graph@1/graph_laws/empty_graph
+        hirsel.ai/graph@1/graph_laws/kahn_always_takes_the_smallest_ready_index
+        hirsel.ai/graph@1/graph_laws/every_arc_is_reachable_but_islands_are_separate
+        hirsel.ai/graph@1/graph_laws/tarjan_emits_sinks_first_and_condenses_parallel_crossings
+        hirsel.ai/graph@1/graph_laws/weak_components_include_isolated_vertices_and_reverse_arcs
+        hirsel.ai/graph@1/graph_laws/undirected_tarjan_after_removing_bridge
+        hirsel.ai/graph@1/graph_laws/diamond_and_edges_into_finished_components
+        hirsel.ai/graph@1/graph_laws/deep_chain_then_back_edge
+        hirsel.ai/graph@1/graph_laws/parallel_arcs_and_undirected_cycles
+        hirsel.ai/graph@1/graph_laws/shortest_paths_are_stable_under_edge_permutations
+        hirsel.ai/graph@1/graph_laws/unit_weight_distances_and_unreachable_target
+        hirsel.ai/graph@1/graph_laws/zero_cost_cycles_and_improved_distances
+        hirsel.ai/graph@1/graph_laws/overflow_only_refuses_an_unrepresentable_optimum
+        hirsel.ai/graph@1/graph_laws/invalid_vertices_and_resource_limits
         hirsel.ai/graph@1/graph_laws/all_directed_graphs_on_three_vertices
+        hirsel.ai/graph@1/union_find_laws/invalid_ids_never_join_or_alias
+        hirsel.ai/graph@1/union_find_laws/balanced_merges_and_growth
         hirsel.ai/graph@1/union_find_laws/every_pair_matches_flat_partition_after_each_merge
 
   consumer:
