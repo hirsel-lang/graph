@@ -16,7 +16,7 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@3500792fc2e122c3dc8c1ab70f0dba36bc0d5c5f
     with:
-      floors: '{".": 18}'
+      floors: '{".": 19}'
       required: |-
         hirsel.ai/graph@1/graph_laws/empty_graph
         hirsel.ai/graph@1/graph_laws/kahn_always_takes_the_smallest_ready_index
@@ -33,6 +33,7 @@ jobs:
         hirsel.ai/graph@1/graph_laws/overflow_only_refuses_an_unrepresentable_optimum
         hirsel.ai/graph@1/graph_laws/invalid_vertices_and_resource_limits
         hirsel.ai/graph@1/graph_laws/all_directed_graphs_on_three_vertices
+        hirsel.ai/graph@1/graph_laws/kronecker_routes_match_edge_relaxation
         hirsel.ai/graph@1/union_find_laws/invalid_ids_never_join_or_alias
         hirsel.ai/graph@1/union_find_laws/balanced_merges_and_growth
         hirsel.ai/graph@1/union_find_laws/every_pair_matches_flat_partition_after_each_merge

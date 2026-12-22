@@ -385,3 +385,129 @@ fn all_directed_graphs_on_three_vertices() -> Result[(), String] {
     }
     Ok(())
 }
+
+// The Kronecker shape and weight range of the GAP benchmark suite: a few hubs, many
+// parallel arcs and self-loops, and vertices no arc touches.
+fn kronecker(scale: u64, degree: u64, start: u64) -> List[graph.Edge] {
+    let mut edges: List[graph.Edge] = list.new()
+    let mut seed = start
+    for _ in 0 .. degree << scale {
+        let mut from = 0u64
+        let mut to = 0u64
+        for _ in 0 .. scale {
+            seed = seed * 48271 % 2147483647
+            let r = seed / 32 % 100
+            from = from * 2
+            to = to * 2
+            if r >= 76 {
+                from += 1
+            }
+            if r >= 57 && r < 76 || r >= 95 {
+                to += 1
+            }
+        }
+        seed = seed * 48271 % 2147483647
+        list.push(mut edges, w(from, to, 1 + seed / 32 % 255))
+    }
+    take edges
+}
+
+// Relaxes every edge until nothing improves.
+fn relaxed(n: u64, both: bool, edges: List[graph.Edge], source: u64, unit: bool) -> List[u64] {
+    let mut distance: List[u64] = list.new()
+    list.fill(mut distance, n, MAX)
+    distance[source] = 0
+    let mut changed = true
+    while changed {
+        changed = false
+        for edge in edges {
+            let cost = if unit {
+                1
+            } else {
+                edge.weight
+            }
+            if distance[edge.from] != MAX && distance[edge.from] + cost < distance[edge.to] {
+                distance[edge.to] = distance[edge.from] + cost
+                changed = true
+            }
+            if both && distance[edge.to] != MAX && distance[edge.to] + cost < distance[edge.from] {
+                distance[edge.from] = distance[edge.to] + cost
+                changed = true
+            }
+        }
+    }
+    take distance
+}
+
+fn check_route(
+    g: graph.Graph,
+    source: u64,
+    target: u64,
+    distance: u64,
+    unit: bool,
+    found: Result[Option[graph.Path], graph.GraphError],
+) {
+    let Ok(route) = found else {
+        fail("valid query refused")
+    }
+    let Some(path) = route else {
+        assert(distance == MAX)
+        return
+    }
+    let count = list.len(path.vertices)
+    assert(path.cost == distance)
+    assert(path.vertices[0] == source && path.vertices[count - 1] == target)
+    let mut total = 0u64
+    for i in 1 .. count {
+        let Ok(row) = graph.neighbors(g, path.vertices[i - 1]) else {
+            fail("path left the graph")
+        }
+        let mut best = MAX
+        for edge in row {
+            if edge.to == path.vertices[i] && edge.weight < best {
+                best = edge.weight
+            }
+        }
+        assert(best != MAX)
+        total += if unit {
+            1
+        } else {
+            best
+        }
+    }
+    assert(total == distance)
+}
+
+@test
+fn kronecker_routes_match_edge_relaxation() -> Result[(), String] {
+    let n = 256u64
+    let edges = kronecker(8, 8, 27)
+    let directions: List[(graph.Direction, bool)] = [(Directed, false), (Undirected, true)]
+    for (direction, both) in directions {
+        let g = fixture(n, direction, edges)
+        for source in [0u64, 37u64] {
+            let hops = relaxed(n, both, edges, source, true)
+            let costs = relaxed(n, both, edges, source, false)
+            for target in 0 .. n {
+                check_route(
+                    g,
+                    source,
+                    target,
+                    hops[target],
+                    true,
+                    graph.shortest_path_bfs(g, source, target),
+                )
+                check_route(
+                    g,
+                    source,
+                    target,
+                    costs[target],
+                    false,
+                    graph.dijkstra(g, source, target),
+                )
+                assert(graph.reachable(g, source, target) == Ok(hops[target] != MAX))
+            }
+        }
+    }
+    Ok(())
+}
