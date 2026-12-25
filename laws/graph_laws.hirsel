@@ -439,6 +439,61 @@ fn relaxed(n: u64, both: bool, edges: List[graph.Edge], source: u64, unit: bool)
     take distance
 }
 
+fn check_closure(n: u64, direction: graph.Direction, edges: List[graph.Edge]) {
+    let g = fixture(n, direction, edges)
+    if n > 0 {
+        assert(graph.transitive_closure(g, n * n - 1) == Error(CellLimit))
+    }
+    let Ok(matrix) = graph.transitive_closure(g, n * n) else {
+        fail("exact closure budget refused")
+    }
+    assert(list.len(matrix) == n)
+    for source in 0 .. n {
+        let hops = relaxed(n, direction == Undirected, edges, source, true)
+        assert(list.len(matrix[source]) == n)
+        for target in 0 .. n {
+            assert(matrix[source][target] == (hops[target] != MAX))
+        }
+    }
+}
+
+@test
+fn closure_matches_full_edge_relaxation() -> Result[(), String] {
+    check_closure(0, Directed, [])
+    check_closure(0, Undirected, [])
+    check_closure(1, Directed, [e(0, 0)])
+    check_closure(129, Undirected, [])
+    let large = fixture(65537, Directed, [])
+    assert(graph.transitive_closure(large, 65537u64 * 65537 - 1) == Error(CellLimit))
+    for n in [9u64, 10u64, 63u64, 64u64, 65u64, 127u64, 128u64, 129u64] {
+        let mut edges: List[graph.Edge] = list.new()
+        for v in 1 .. n {
+            list.push(mut edges, e(v, v - 1))
+        }
+        check_closure(n, Directed, edges)
+        list.push(mut edges, e(0, n - 1))
+        check_closure(n, Directed, edges)
+    }
+    let mut interleaved: List[graph.Edge] = [e(0, 1), e(63, 64), e(127, 128)]
+    for v in 3u64 .. 129 {
+        list.push(mut interleaved, e(v, v - 3))
+        if v % 3 != 2 {
+            list.push(mut interleaved, e(v - 3, v))
+        }
+    }
+    check_closure(129, Directed, interleaved)
+    for seed in [11u64, 73u64, 1259u64] {
+        let mut edges = kronecker(7, 4, seed)
+        list.push(mut edges, w(63, 64, MAX))
+        list.push(mut edges, w(63, 64, 0))
+        list.push(mut edges, e(64, 127))
+        list.push(mut edges, e(127, 63))
+        check_closure(129, Directed, edges)
+        check_closure(129, Undirected, edges)
+    }
+    Ok(())
+}
+
 fn check_route(
     g: graph.Graph,
     source: u64,

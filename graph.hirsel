@@ -378,6 +378,87 @@ pub fn dijkstra(g: Graph, source: u64, target: u64) -> Result[Option[Path], Grap
     Ok(None)
 }
 
+// Keep completed rows and switch to packed propagation after at most 8n extra arc scans.
+fn direct_rows(g: Graph, mut matrix: List[List[bool]]) {
+    let n = vertex_count(g)
+    let mut budget = 8 * n
+    let mut stack: List[u64] = list.new()
+    for source in 0 .. n {
+        let mut row = list.filled(n, false)
+        row[source] = true
+        list.push(mut stack, source)
+        while let Some(v) = list.pop(mut stack) {
+            for i in g.offsets[v] .. g.offsets[v + 1] {
+                let w = g.arcs[i].to
+                if row[w] {
+                    continue
+                }
+                row[w] = true
+                let degree = g.offsets[w + 1] - g.offsets[w]
+                if degree > budget {
+                    return
+                }
+                if degree > 0 {
+                    budget -= degree
+                    list.push(mut stack, w)
+                }
+            }
+        }
+        list.push(mut matrix, take row)
+    }
+}
+
+// Tarjan numbers sinks first, so every crossing arc leads to a complete row.
+fn propagate(
+    g: Graph,
+    components: Components,
+    first: List[u64],
+    next: List[u64],
+    words: u64,
+    mut bits: List[u64],
+) {
+    let n = vertex_count(g)
+    for c in 0 .. components.count {
+        let dst = c * words
+        let mut v = first[c]
+        while v != n {
+            for i in g.offsets[v] .. g.offsets[v + 1] {
+                let w = g.arcs[i].to
+                let at = dst + w / 64
+                let mask = 1u64 << (w % 64)
+                if bits[at] & mask != 0 {
+                    continue
+                }
+                if g.offsets[w] == g.offsets[w + 1] {
+                    bits[at] |= mask
+                    continue
+                }
+                let src = components.of[w] * words
+                for j in 0 .. words {
+                    bits[dst + j] |= bits[src + j]
+                }
+            }
+            v = next[v]
+        }
+    }
+}
+
+fn unpack(bits: List[u64], n: u64) -> List[bool] {
+    let mut row = list.filled(n, false)
+    for i in 0 .. list.len(bits) {
+        let mut word = bits[i]
+        if word == MAX {
+            list.fill_slice(mut row, i * 64, 64, true)
+            continue
+        }
+        while word != 0 {
+            row[i * 64 + int.widen(int.trailing_zeros(word))] = true
+            word &= word - 1
+        }
+    }
+    take row
+}
+
 /// Reflexive reachability matrix, indexed by source then target.
 pub fn transitive_closure(g: Graph, max_cells: u64) -> Result[List[List[bool]], GraphError] {
     let n = vertex_count(g)
@@ -385,13 +466,35 @@ pub fn transitive_closure(g: Graph, max_cells: u64) -> Result[List[List[bool]], 
         return Error(CellLimit)
     }
     let mut matrix: List[List[bool]] = list.with_capacity(n)
-    for source in 0 .. n {
-        let prev = bfs(g, source, n)
-        let mut row: List[bool] = list.with_capacity(n)
-        for parent in prev {
-            list.push(mut row, parent != n)
+    direct_rows(g, mut matrix)
+    if list.len(matrix) == n {
+        return Ok(take matrix)
+    }
+    let components = strongly_connected(g)
+    let words = (n + 63) / 64
+    let mut bits = list.filled(components.count * words, 0u64)
+    let mut first = list.filled(components.count, n)
+    let mut next = list.filled(n, n)
+    // Link members in ascending order so each component's first output row can be copied.
+    for i in 0 .. n {
+        let v = n - 1 - i
+        let c = components.of[v]
+        next[v] = first[c]
+        first[c] = v
+        bits[c * words + v / 64] |= 1u64 << (v % 64)
+    }
+    if g.direction == Directed && components.count > 1 {
+        propagate(g, components, first, next, words, mut bits)
+    }
+    for v in list.len(matrix) .. n {
+        let c = components.of[v]
+        if first[c] == v {
+            let start = c * words
+            list.push(mut matrix, unpack(list.slice(bits, start, start + words), n))
+        } else {
+            let row = clone(matrix[first[c]])
+            list.push(mut matrix, take row)
         }
-        list.push(mut matrix, take row)
     }
     Ok(take matrix)
 }
