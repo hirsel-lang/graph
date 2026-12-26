@@ -39,16 +39,15 @@ pub fn add_node(mut sets: UnionFind) -> u64 {
 
 fn root(mut sets: UnionFind, v: u64) -> u64 {
     let mut r = v
-    while sets.parent[r] != r {
-        r = sets.parent[r]
+    let mut p = sets.parent[r]
+    let mut gp = sets.parent[p]
+    while p != gp {
+        sets.parent[r] = gp
+        r = gp
+        p = sets.parent[r]
+        gp = sets.parent[p]
     }
-    let mut at = v
-    while sets.parent[at] != r {
-        let next = sets.parent[at]
-        sets.parent[at] = r
-        at = next
-    }
-    r
+    p
 }
 
 /// The current representative may change after a successful union.
