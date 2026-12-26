@@ -125,8 +125,7 @@ pub fn topological_order(g: Graph) -> Result[List[u64], GraphError] {
         return Error(RequiresDirected)
     }
     let n = vertex_count(g)
-    let mut incoming: List[u64] = list.new()
-    list.fill(mut incoming, n, 0)
+    let mut incoming: List[u64] = list.filled(n, 0u64)
     for edge in g.arcs {
         incoming[edge.to] += 1
     }
@@ -162,10 +161,8 @@ type Visit {
 /// Tarjan component IDs run from sinks to sources.
 pub fn strongly_connected(g: Graph) -> Components {
     let n = vertex_count(g)
-    let mut visits: List[Visit] = list.new()
-    list.fill(mut visits, n, Visit(index: 0, low: 0, active: false))
-    let mut ids: List[u64] = list.new()
-    list.fill(mut ids, n, 0)
+    let mut visits: List[Visit] = list.filled(n, Visit(index: 0, low: 0, active: false))
+    let mut ids: List[u64] = list.filled(n, 0u64)
     let mut count = 0u64
     let mut index = 0u64
     let mut active: List[u64] = list.new()
@@ -243,8 +240,7 @@ fn forest(g: Graph) -> (Components, bool) {
             cycle = true
         }
     }
-    let mut label: List[u64] = list.new()
-    list.fill(mut label, n, n)
+    let mut label: List[u64] = list.filled(n, n)
     let mut ids: List[u64] = list.with_capacity(n)
     let mut count = 0u64
     for v in 0 .. n {
@@ -290,8 +286,7 @@ fn validate(g: Graph, source: u64, target: u64) -> Result[(), GraphError] {
 // The vertex count serves as both the unseen marker and an unreachable stop.
 fn bfs(g: Graph, source: u64, stop: u64) -> List[u64] {
     let n = vertex_count(g)
-    let mut prev: List[u64] = list.new()
-    list.fill(mut prev, n, n)
+    let mut prev: List[u64] = list.filled(n, n)
     prev[source] = source
     let mut queue: List[u64] = [source]
     let mut head = 0u64
@@ -341,10 +336,8 @@ pub fn shortest_path_bfs(g: Graph, source: u64, target: u64) -> Result[Option[Pa
 pub fn dijkstra(g: Graph, source: u64, target: u64) -> Result[Option[Path], GraphError] {
     validate(g, source, target)?
     let n = vertex_count(g)
-    let mut prev: List[u64] = list.new()
-    let mut dist: List[u64] = list.new()
-    list.fill(mut prev, n, n)
-    list.fill(mut dist, n, 0)
+    let mut prev: List[u64] = list.filled(n, n)
+    let mut dist: List[u64] = list.filled(n, 0u64)
     prev[source] = source
     let mut open: Heap[(u64, u64)] = heap.new()
     heap.push(mut open, (0, source))
