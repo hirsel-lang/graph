@@ -514,83 +514,115 @@ fn closure_matches_full_edge_relaxation() -> Result[(), String] {
     Ok(())
 }
 
-fn check_route(
-    g: graph.Graph,
-    source: u64,
-    target: u64,
-    distance: u64,
-    unit: bool,
-    found: Result[Option[graph.Path], graph.GraphError],
-) {
-    let Ok(route) = found else {
-        fail("valid query refused")
+// Each step takes the least neighbor that is one hop nearer to the target.
+fn first_route(g: graph.Graph, source: u64, target: u64, hops: List[u64]) -> Option[graph.Path] {
+    if hops[source] == MAX {
+        return None
     }
-    let Some(path) = route else {
-        assert(distance == MAX)
-        return
-    }
-    let count = list.len(path.vertices)
-    assert(path.cost == distance)
-    assert(path.vertices[0] == source && path.vertices[count - 1] == target)
-    let mut total = 0u64
-    for i in 1 .. count {
-        let Ok(row) = graph.neighbors(g, path.vertices[i - 1]) else {
+    let mut vertices: List[u64] = [source]
+    let mut v = source
+    while v != target {
+        let Ok(row) = graph.neighbors(g, v) else {
             fail("path left the graph")
         }
-        let mut best = MAX
-        for j in 0 .. list.len(row.to) {
-            if int.widen(row.to[j]) == path.vertices[i] && row.weight[j] < best {
-                best = row.weight[j]
+        let mut next = MAX
+        for to in row.to {
+            if hops[to] == hops[v] - 1 && int.widen(to) < next {
+                next = int.widen(to)
             }
         }
-        assert(best != MAX)
-        total += if unit {
-            1
-        } else {
-            best
+        list.push(mut vertices, next)
+        v = next
+    }
+    Some(graph.Path(cost: hops[source], vertices: take vertices))
+}
+
+// Settles the least open cost and vertex by a full scan. Returns costs and predecessors.
+fn settled(n: u64, arcs: List[graph.Edge], source: u64) -> (List[u64], List[u64]) {
+    let mut cost: List[u64] = list.new()
+    list.fill(mut cost, n, MAX)
+    cost[source] = 0
+    let mut previous: List[u64] = list.new()
+    list.fill(mut previous, n, source)
+    let mut done: List[bool] = list.new()
+    list.fill(mut done, n, false)
+    loop {
+        let mut v = n
+        for u in 0 .. n {
+            if !done[u] && cost[u] != MAX && (v == n || cost[u] < cost[v]) {
+                v = u
+            }
+        }
+        if v == n {
+            return (take cost, take previous)
+        }
+        done[v] = true
+        for arc in arcs {
+            if arc.from == v && cost[v] + arc.weight < cost[arc.to] {
+                cost[arc.to] = cost[v] + arc.weight
+                previous[arc.to] = v
+            }
         }
     }
-    assert(total == distance)
 }
 
 @test
-fn kronecker_routes_match_edge_relaxation() -> Result[(), String] {
+fn kronecker_routes_keep_cost_and_tie_order() -> Result[(), String] {
     let n = 256u64
-    let light = kronecker(8, 8, 27)
-    let mut heavy: List[graph.Edge] = list.new()
-    for edge in light {
-        list.push(mut heavy, w(edge.from, edge.to, edge.weight << 48))
-    }
-    let cases: List[
-        (graph.Direction, bool, List[graph.Edge]),
-    ] = [
-        (Directed, false, clone(light)),
-        (Undirected, true, clone(light)),
-        (Undirected, true, clone(heavy)),
-    ]
-    for (direction, both, edges) in cases {
-        let g = fixture(n, direction, edges)
+    let edges = kronecker(8, 8, 27)
+    for (
+        both,
+        tied,
+        shift,
+    ) in [
+        (false, false, 0u64),
+        (true, false, 0u64),
+        (true, false, 48u64),
+        (false, true, 0u64),
+        (true, true, 60u64),
+    ] {
+        let mut weighted: List[graph.Edge] = list.new()
+        let mut arcs: List[graph.Edge] = list.new()
+        let mut reversed: List[graph.Edge] = list.new()
+        for edge in edges {
+            let weight = if tied {
+                edge.weight % 3
+            } else {
+                edge.weight
+            }
+                << shift
+            list.push(mut weighted, w(edge.from, edge.to, weight))
+            list.push(mut arcs, w(edge.from, edge.to, weight))
+            list.push(mut reversed, w(edge.to, edge.from, weight))
+            if both {
+                list.push(mut arcs, w(edge.to, edge.from, weight))
+            }
+        }
+        let direction = if both {
+            graph.Undirected
+        } else {
+            graph.Directed
+        }
+        let g = fixture(n, direction, weighted)
         for source in [0u64, 37u64] {
-            let hops = relaxed(n, both, edges, source, true)
-            let costs = relaxed(n, both, edges, source, false)
+            let (costs, previous) = settled(n, arcs, source)
             for target in 0 .. n {
-                check_route(
-                    g,
-                    source,
-                    target,
-                    hops[target],
-                    true,
-                    graph.shortest_path_bfs(g, source, target),
-                )
-                check_route(
-                    g,
-                    source,
-                    target,
-                    costs[target],
-                    false,
-                    graph.dijkstra(g, source, target),
-                )
-                assert(graph.reachable(g, source, target) == Ok(hops[target] != MAX))
+                let hops = relaxed(n, both, reversed, target, true)
+                let shortest = first_route(g, source, target, hops)
+                assert(graph.reachable(g, source, target) == Ok(shortest != None))
+                assert(graph.shortest_path_bfs(g, source, target) == Ok(take shortest))
+                let mut cheapest: Option[graph.Path] = None
+                if costs[target] != MAX {
+                    let mut vertices: List[u64] = [target]
+                    let mut v = target
+                    while v != source {
+                        v = previous[v]
+                        list.push(mut vertices, v)
+                    }
+                    list.reverse(mut vertices)
+                    cheapest = Some(graph.Path(cost: costs[target], vertices: take vertices))
+                }
+                assert(graph.dijkstra(g, source, target) == Ok(take cheapest))
             }
         }
     }

@@ -74,10 +74,15 @@ errors, even if the limits allow them. Bad endpoints and query indices return
 
 A graph takes 4 bytes per vertex and 12 bytes per stored arc. The build is a
 radix sort in linear time, with two 16-byte records per arc as scratch space.
-BFS, connected components and iterative Tarjan use linear vertex scratch space.
-Kahn keeps ready vertices in a 64-way bitmap tree. Dijkstra can queue one entry
-per successful relaxation, 8 bytes each if every path cost and vertex ID fit in
-64 bits together and 16 bytes otherwise.
+All other operations except closure use linear scratch space per vertex, and
+Dijkstra also queues 4 bytes per successful relaxation.
+
+`shortest_path_bfs` and `reachable` search an undirected graph from both ends,
+and a directed graph from the source, because no reverse arcs are stored.
+Dijkstra keeps vertices in buckets by path cost, and a 64-way bitmap tree puts
+those of equal cost in vertex order. Topological order keeps its ready vertices
+in the same kind of tree.
+
 Closure runs a BFS per vertex and stores n² booleans. The caller's Hirsel
 root limit still applies to all allocations.
 

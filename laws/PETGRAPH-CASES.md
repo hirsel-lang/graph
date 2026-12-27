@@ -12,7 +12,7 @@ The cases of `tests/graph.rs` in petgraph 0.8.3 (`162903562ce5b00cdba390a0d9c1bb
 | `connected_comp` | `weak_components_include_isolated_vertices_and_reverse_arcs` |
 | `cyclic` | `parallel_arcs_and_undirected_cycles` |
 | `dijkstra` example | `unit_weight_distances_and_unreachable_target` |
-| `dijk` | Not copied: `kronecker_routes_match_edge_relaxation` checks weighted undirected distances |
+| `dijk` | Not copied: `kronecker_routes_keep_cost_and_tie_order` checks weighted undirected distances |
 
 These have no counterpart, because the package has no such operation:
 

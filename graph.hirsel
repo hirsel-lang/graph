@@ -18,7 +18,6 @@ pub opaque type Graph {
     offsets: List[u32],
     to: List[u32],
     weight: List[u64],
-    heaviest: u64,
 }
 
 /// One outgoing row. Arc i leads to to[i] and has weight weight[i].
@@ -94,7 +93,6 @@ fn construct(
     let mask = radix - 1
     let half = digits * radix
     let mut counts = list.filled(2 * half, 0u32)
-    let mut heaviest = 0u64
     for edge in edges {
         if edge.from >= n {
             return Error(InvalidVertex(edge.from))
@@ -108,9 +106,6 @@ fn construct(
                 return Error(ArcLimit)
             }
             size += 1
-        }
-        if edge.weight > heaviest {
-            heaviest = edge.weight
         }
         let mut to = edge.to
         let mut from = edge.from
@@ -158,7 +153,7 @@ fn construct(
         arcs = take sorted
         sorted = take previous
     }
-    Ok(columns(n, direction, arcs, heaviest, merge))
+    Ok(columns(n, direction, arcs, merge))
 }
 
 fn scatter(
@@ -177,7 +172,7 @@ fn scatter(
     }
 }
 
-fn columns(n: u64, direction: Direction, arcs: List[Arc], heaviest: u64, merge: bool) -> Graph {
+fn columns(n: u64, direction: Direction, arcs: List[Arc], merge: bool) -> Graph {
     let size = list.len(arcs)
     let mut offsets = list.filled(n + 1, 0u32)
     let mut to = list.filled(size, 0u32)
@@ -211,7 +206,7 @@ fn columns(n: u64, direction: Direction, arcs: List[Arc], heaviest: u64, merge: 
     if parallel {
         order_parallel(offsets, to, mut weight)
     }
-    Graph(direction, offsets: take offsets, to: take to, weight: take weight, heaviest)
+    Graph(direction, offsets: take offsets, to: take to, weight: take weight)
 }
 
 fn order_parallel(offsets: List[u32], to: List[u32], mut weight: List[u64]) {
@@ -261,26 +256,31 @@ pub fn neighbors(g: Graph, v: u64) -> Result[Neighbors, GraphError] in g {
     Ok(Neighbors(to: list.slice(g.to, start, end), weight: list.slice(g.weight, start, end)))
 }
 
-// A set of vertices as a complete tree of 64-way bitmaps. The children of word i start at
-// 64i + 1, and its bits say which of them are not empty. The leaves hold the vertices.
-type VertexSet {
+// A set of small integers as a complete tree of 64-way bitmaps. The children of word i start at
+// 64i + 1, and its bits say which of them are not empty. The leaves hold the members.
+type IdSet {
     leaves: u64,
+    // The leaf with the least member, or MAX if there is none.
+    first: u64,
     words: List[u64],
 }
 
-fn vertex_set(n: u64) -> VertexSet {
+fn id_set(n: u64) -> IdSet {
     let mut leaves = 0u64
     let mut width = 1u64
     while width * 64 < n {
         leaves += width
         width *= 64
     }
-    VertexSet(leaves, words: list.filled(leaves + n / 64 + 1, 0u64))
+    IdSet(leaves, first: MAX, words: list.filled(leaves + n / 64 + 1, 0u64))
 }
 
-fn insert(mut set: VertexSet, v: u64) noalloc {
-    let mut word = set.leaves + v / 64
-    let mut bit = v % 64
+fn insert(mut set: IdSet, id: u64) noalloc {
+    let mut word = set.leaves + id / 64
+    let mut bit = id % 64
+    if word < set.first {
+        set.first = word
+    }
     loop {
         let old = set.words[word]
         set.words[word] = old | (1u64 << bit)
@@ -292,24 +292,32 @@ fn insert(mut set: VertexSet, v: u64) noalloc {
     }
 }
 
-fn take_least(mut set: VertexSet) -> Option[u64] noalloc {
-    if set.words[0] == 0 {
+fn take_least(mut set: IdSet) -> Option[u64] noalloc {
+    let mut word = set.first
+    if word == MAX {
         return None
-    }
-    let mut word = 0u64
-    while word < set.leaves {
-        word = (word << 6) + 1 + int.widen(int.trailing_zeros(set.words[word]))
     }
     let bits = set.words[word]
     let least = ((word - set.leaves) << 6) + int.widen(int.trailing_zeros(bits))
     let mut left = bits & (bits - 1)
     set.words[word] = left
+    if left != 0 {
+        return Some(least)
+    }
     while left == 0 && word > 0 {
         word = (word - 1) / 64
         let above = set.words[word]
         left = above & (above - 1)
         set.words[word] = left
     }
+    if left == 0 {
+        set.first = MAX
+        return Some(least)
+    }
+    while word < set.leaves {
+        word = (word << 6) + 1 + int.widen(int.trailing_zeros(set.words[word]))
+    }
+    set.first = word
     Some(least)
 }
 
@@ -322,7 +330,7 @@ pub fn topological_order(g: Graph) -> Result[List[u64], GraphError] {
     for w in g.to {
         incoming[w] += 1
     }
-    let mut ready = vertex_set(n)
+    let mut ready = id_set(n)
     for v in 0 .. n {
         if incoming[v] == 0 {
             insert(mut ready, v)
@@ -335,6 +343,7 @@ pub fn topological_order(g: Graph) -> Result[List[u64], GraphError] {
             let left = incoming[w] - 1
             incoming[w] = left
             if left == 0 {
+                list.prefetch(g.offsets, int.widen(w))
                 insert(mut ready, int.widen(w))
             }
         }
@@ -453,14 +462,14 @@ pub fn condensation(g: Graph) -> Condensation {
 }
 
 // Rem's union-find. A parent never exceeds its child, so each root is the least member of its set.
-fn forest(g: Graph) -> (Components, bool) {
+/// Weak components, numbered by least member.
+pub fn connected_components(g: Graph) -> Components {
     let n = vertex_count(g)
     let mut parent: List[u32] = list.with_capacity(n)
     let top: u32 = int.narrow(n)
     for v in 0 .. top {
         list.push(mut parent, v)
     }
-    let mut cycle = false
     for v in 0 .. top {
         for i in g.offsets[v] .. g.offsets[int.widen(v) + 1] {
             let w = g.to[i]
@@ -469,7 +478,6 @@ fn forest(g: Graph) -> (Components, bool) {
             }
             let mut a = v
             let mut b = w
-            let mut merged = false
             while parent[a] != parent[b] {
                 if parent[a] < parent[b] {
                     let other = a
@@ -479,13 +487,9 @@ fn forest(g: Graph) -> (Components, bool) {
                 let above = parent[a]
                 parent[a] = parent[b]
                 if above == a {
-                    merged = true
                     break
                 }
                 a = above
-            }
-            if !merged {
-                cycle = true
             }
         }
     }
@@ -501,19 +505,14 @@ fn forest(g: Graph) -> (Components, bool) {
             list.push(mut ids, id)
         }
     }
-    (Components(count, of: take ids), cycle)
-}
-
-/// Weak components, numbered by least member.
-pub fn connected_components(g: Graph) -> Components {
-    let (take components, _) = forest(g)
-    take components
+    Components(count, of: take ids)
 }
 
 pub fn has_cycle(g: Graph) -> bool {
     if g.direction == Undirected {
-        let (_, cycle) = forest(g)
-        return cycle
+        // A forest stores two arcs for each edge that joins two trees, and nothing else.
+        let trees = connected_components(g).count
+        return arc_count(g) != 2 * (vertex_count(g) - trees)
     }
     if let Error(Cycle) = topological_order(g) {
         return true
@@ -531,182 +530,186 @@ fn validate(g: Graph, source: u64, target: u64) -> Result[(), GraphError] {
     Ok(())
 }
 
-// The first vertex to reach each one, or n. Stops once the target has one.
-fn search(g: Graph, source: u64, target: u64) -> List[u32] {
+// One end of a two-ended search. The queue holds the vertices found, level by level, and the last
+// level starts at start. A mark is 0 before its vertex is found.
+type Side {
+    marks: List[u32],
+    queue: List[u32],
+    start: u64,
+}
+
+fn side(g: Graph, root: u64, mark: u32) -> Side {
     let n = vertex_count(g)
-    let unseen: u32 = int.narrow(n)
-    let mut previous = list.filled(n, unseen)
-    previous[source] = int.narrow(source)
-    if source == target {
-        return take previous
-    }
-    let mut queue = list.filled(n, 0u32)
-    queue[0] = int.narrow(source)
-    let mut head = 0u64
-    let mut tail = 1u64
-    while head < tail {
-        let v = queue[head]
-        head += 1
-        for i in g.offsets[v] .. g.offsets[int.widen(v) + 1] {
-            let w = g.to[i]
-            if previous[w] == unseen {
-                previous[w] = v
-                if int.widen(w) == target {
-                    return take previous
+    let mut marks = list.filled(n, 0u32)
+    marks[root] = mark
+    let mut queue: List[u32] = list.with_capacity(n)
+    list.push(mut queue, int.narrow(root))
+    Side(marks: take marks, queue: take queue, start: 0)
+}
+
+// Add the next level and report whether it holds a vertex of the other side. The source side
+// marks a vertex with the first one to find it, plus 1, and stops where the sides meet. The
+// target side has a depth and marks the whole level with it.
+fn expand(g: Graph, mut near: Side, far: Side, goal: u64, depth: Option[u32]) -> bool {
+    let both = g.direction == Undirected
+    let mut met = false
+    let start = near.start
+    let end = list.len(near.queue)
+    near.start = end
+    for head in start .. end {
+        if head + 16 < end {
+            list.prefetch(g.offsets, int.widen(near.queue[head + 16]))
+            list.prefetch(g.to, int.widen(g.offsets[near.queue[head + 8]]))
+        }
+        let v = near.queue[head]
+        let mark = option.unwrap_or(depth, v + 1)
+        for w in list.slice(g.to, int.widen(g.offsets[v]), int.widen(g.offsets[int.widen(v) + 1])) {
+            if near.marks[w] != 0 {
+                continue
+            }
+            near.marks[w] = mark
+            list.push(mut near.queue, w)
+            if int.widen(w) == goal || (both && far.marks[w] != 0) {
+                if depth == None {
+                    return true
                 }
-                queue[tail] = w
-                tail += 1
+                met = true
             }
         }
     }
-    take previous
+    met
+}
+
+// The first of the shortest paths in the order of their vertices. Rows are sorted, so the source
+// side finds vertices in the order of their first paths. Undirected rows also lead back from the
+// target, and the side with fewer vertices in its last level goes next.
+fn route(g: Graph, source: u64, target: u64) -> Option[List[u64]] {
+    if source == target {
+        return Some([source])
+    }
+    let mut front = side(g, source, int.narrow(source + 1))
+    let mut back = side(g, target, 1)
+    let mut depth = 1u32
+    loop {
+        let ahead = list.len(front.queue) - front.start
+        let behind = list.len(back.queue) - back.start
+        if ahead == 0 || behind == 0 {
+            return None
+        }
+        if g.direction == Directed || ahead <= behind {
+            if expand(g, mut front, back, target, None) {
+                break
+            }
+        } else {
+            depth += 1
+            if expand(g, mut back, front, source, Some(depth)) {
+                break
+            }
+        }
+    }
+    let mut at = front.start
+    while back.marks[front.queue[at]] == 0 {
+        at += 1
+    }
+    let middle: u64 = int.widen(front.queue[at])
+    let mut vertices: List[u64] = [middle]
+    let mut v = middle
+    while v != source {
+        v = int.widen(front.marks[v] - 1)
+        list.push(mut vertices, v)
+    }
+    list.reverse(mut vertices)
+    v = middle
+    for left in 1 .. back.marks[middle] {
+        let mut i = g.offsets[v]
+        while back.marks[g.to[i]] != back.marks[middle] - left {
+            i += 1
+        }
+        v = int.widen(g.to[i])
+        list.push(mut vertices, v)
+    }
+    Some(take vertices)
 }
 
 pub fn reachable(g: Graph, source: u64, target: u64) -> Result[bool, GraphError] {
     validate(g, source, target)?
-    Ok(int.widen(search(g, source, target)[target]) != vertex_count(g))
-}
-
-fn walk_back(previous: List[u32], target: u64) -> List[u64] {
-    let mut vertices: List[u64] = [target]
-    let mut v = target
-    while int.widen(previous[v]) != v {
-        v = int.widen(previous[v])
-        list.push(mut vertices, v)
-    }
-    list.reverse(mut vertices)
-    take vertices
+    Ok(route(g, source, target) != None)
 }
 
 pub fn shortest_path_bfs(g: Graph, source: u64, target: u64) -> Result[Option[Path], GraphError] {
     validate(g, source, target)?
-    let previous = search(g, source, target)
-    if int.widen(previous[target]) == vertex_count(g) {
+    let Some(take vertices) = route(g, source, target) else {
         return Ok(None)
     }
-    let vertices = walk_back(previous, target)
     Ok(Some(Path(cost: list.len(vertices) - 1, vertices: take vertices)))
 }
 
-// A four-way heap of distinct keys.
-fn heap_push[K: ordered + plain](mut keys: List[K], key: K) {
-    let mut at = list.len(keys)
-    list.push(mut keys, key)
-    while at > 0 {
-        let above = (at - 1) / 4
-        if !(key < keys[above]) {
-            break
-        }
-        keys[at] = keys[above]
-        at = above
-    }
-    keys[at] = key
-}
-
-fn heap_pop[K: ordered + plain](mut keys: List[K]) -> Option[K] {
-    let Some(key) = list.pop(mut keys) else {
-        return None
-    }
-    let n = list.len(keys)
-    if n == 0 {
-        return Some(key)
-    }
-    let least = keys[0]
-    let mut at = 0u64
-    loop {
-        let child = (at << 2) + 1
-        if child >= n {
-            break
-        }
-        let mut best = child
-        if child + 3 < n {
-            if keys[child + 1] < keys[child] {
-                best = child + 1
-            }
-            let mut other = child + 2
-            if keys[child + 3] < keys[child + 2] {
-                other = child + 3
-            }
-            if keys[other] < keys[best] {
-                best = other
-            }
-        } else {
-            for i in child + 1 .. n {
-                if keys[i] < keys[best] {
-                    best = i
-                }
-            }
-        }
-        if !(keys[best] < key) {
-            break
-        }
-        keys[at] = keys[best]
-        at = best
-    }
-    keys[at] = key
-    Some(least)
-}
-
-type Reached: ordered + key {
+// Vertices by cost, then ID. Those at the least open cost are in open. A later one waits in the
+// slot of the highest hexadecimal digit where its cost differs from the least, so slots are in
+// order of cost, and a vertex moves to a lower digit each time the least cost reaches its slot.
+type Frontier {
     cost: u64,
-    vertex: u64,
+    open: IdSet,
+    waiting: IdSet,
+    slots: List[List[u32]],
+}
+
+fn add(mut frontier: Frontier, v: u32, cost: u64) {
+    let apart = cost ^ frontier.cost
+    if apart == 0 {
+        insert(mut frontier.open, int.widen(v))
+        return
+    }
+    let digit: u64 = (63 - int.widen(int.leading_zeros(apart))) / 4
+    let slot = 16 * digit + ((cost >> (4 * digit)) & 15)
+    while list.len(frontier.slots) <= slot {
+        list.push(mut frontier.slots, list.new())
+    }
+    if list.len(frontier.slots[slot]) == 0 {
+        insert(mut frontier.waiting, slot)
+    }
+    list.push(mut frontier.slots[slot], v)
+}
+
+fn take_nearest(mut frontier: Frontier, g: Graph, distance: List[u64]) -> Option[u64] {
+    loop {
+        if let Some(v) = take_least(mut frontier.open) {
+            return Some(v)
+        }
+        let Some(slot) = take_least(mut frontier.waiting) else {
+            return None
+        }
+        let shift = slot / 16 * 4
+        frontier.cost = (((frontier.cost >> shift) & ~15u64) | (slot % 16)) << shift
+        // Each vertex moves to another slot or settled at a lower cost it had later.
+        let count = list.len(frontier.slots[slot])
+        for i in 0 .. count {
+            if i + 16 < count {
+                list.prefetch(distance, int.widen(frontier.slots[slot][i + 16]))
+            }
+            let v = frontier.slots[slot][i]
+            if distance[v] >= frontier.cost {
+                list.prefetch(g.offsets, int.widen(v))
+                add(mut frontier, v, distance[v])
+            }
+        }
+        list.clear(mut frontier.slots[slot])
+    }
 }
 
 pub fn dijkstra(g: Graph, source: u64, target: u64) -> Result[Option[Path], GraphError] {
     validate(g, source, target)?
-    let n = vertex_count(g)
-    // A shortest path has at most n - 1 arcs. If its cost and a vertex fit in one word, that
-    // word is the heap key.
-    let bits: u64 = 64 - int.widen(int.leading_zeros(n))
-    if g.heaviest <= (MAX >> bits) / n {
-        return settle(
-            g,
-            source,
-            target,
-            bits,
-            fn(cost, v, bits) -> u64 {
-                (cost << bits) | v
-            },
-            fn(key, bits) -> (u64, u64) {
-                (key >> bits, key & ((1u64 << bits) - 1))
-            },
-        )
-    }
-    settle(
-        g,
-        source,
-        target,
-        bits,
-        fn(cost, v, _) -> Reached {
-            Reached(cost, vertex: v)
-        },
-        fn(key, _) -> (u64, u64) {
-            (key.cost, key.vertex)
-        },
-    )
-}
-
-fn settle[K: ordered + plain](
-    g: Graph,
-    source: u64,
-    target: u64,
-    bits: u64,
-    pack: fn(u64, u64, u64) -> K,
-    unpack: fn(K, u64) -> (u64, u64),
-) -> Result[Option[Path], GraphError] {
     let n = vertex_count(g)
     let unseen: u32 = int.narrow(n)
     let mut previous = list.filled(n, unseen)
     let mut distance = list.filled(n, MAX)
     previous[source] = int.narrow(source)
     distance[source] = 0
-    let mut open: List[K] = [pack(0, source, bits)]
+    let mut frontier = Frontier(cost: 0, open: id_set(n), waiting: id_set(256), slots: list.new())
+    insert(mut frontier.open, source)
     let mut overflow = false
-    while let Some(key) = heap_pop(mut open) {
-        let (cost, v) = unpack(key, bits)
-        if cost != distance[v] {
-            continue
-        }
+    while let Some(v) = take_nearest(mut frontier, g, distance) {
+        let cost = frontier.cost
         if v == target {
             return Ok(Some(Path(cost, vertices: walk_back(previous, v))))
         }
@@ -722,10 +725,10 @@ fn settle[K: ordered + plain](
                 continue
             }
             let candidate = cost + weight
-            if candidate < distance[w] || previous[w] == unseen {
+            if candidate < distance[w] || (candidate == MAX && previous[w] == unseen) {
                 previous[w] = int.narrow(v)
                 distance[w] = candidate
-                heap_push(mut open, pack(candidate, int.widen(w), bits))
+                add(mut frontier, w, candidate)
             }
         }
     }
@@ -734,6 +737,17 @@ fn settle[K: ordered + plain](
         return Error(DistanceOverflow)
     }
     Ok(None)
+}
+
+fn walk_back(previous: List[u32], target: u64) -> List[u64] {
+    let mut vertices: List[u64] = [target]
+    let mut v = target
+    while int.widen(previous[v]) != v {
+        v = int.widen(previous[v])
+        list.push(mut vertices, v)
+    }
+    list.reverse(mut vertices)
+    take vertices
 }
 
 // Keep completed rows and switch to packed propagation after at most 8n extra arc scans.
