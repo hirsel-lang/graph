@@ -54,6 +54,8 @@ const MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
 const MAX32: u64 = 0xFFFF_FFFF
 
+const LAST: u32 = 0xFFFF_FFFF
+
 type Arc {
     ends: u64,
     weight: u64,
@@ -530,229 +532,429 @@ fn validate(g: Graph, source: u64, target: u64) -> Result[(), GraphError] {
     Ok(())
 }
 
-// One end of a two-ended search. The queue holds the vertices found, level by level, and the last
-// level starts at start. Each arc reads seen, a quarter of the size of the marks; only a vertex
-// that is set there has a mark.
+// A vertex and the position in the queue of the first vertex with an arc to it.
+type Found {
+    vertex: u32,
+    from: u32,
+}
+
+// One end of a search. The queue holds the vertices found, level by level, and the last level
+// starts at start.
 type Side {
-    seen: List[bool],
-    marks: List[u32],
-    queue: List[u32],
+    queue: List[Found],
     start: u64,
+    depth: u64,
+    // 1 for the source side and 4 for the target side.
+    unit: u8,
 }
 
-fn side(g: Graph, root: u64, mark: u32) -> Side {
-    let n = vertex_count(g)
-    let mut marks = list.filled(n, 0u32)
-    marks[root] = mark
-    let mut seen = list.filled(n, false)
-    seen[root] = true
-    let mut queue: List[u32] = list.with_capacity(n)
-    list.push(mut queue, int.narrow(root))
-    Side(seen: take seen, marks: take marks, queue: take queue, start: 0)
+fn side(root: u64, room: u64, unit: u8) -> Side {
+    let mut queue: List[Found] = list.with_capacity(room)
+    if room != 0 {
+        list.push(mut queue, Found(vertex: int.narrow(root), from: 0))
+    }
+    Side(queue: take queue, start: 0, depth: 0, unit)
 }
 
-// Add the next level and report whether it holds a vertex of the other side. The source side
-// marks a vertex with the first one to find it, plus 1, and stops where the sides meet. The
-// target side has a depth and marks the whole level with it.
-fn expand(g: Graph, mut near: Side, far: Side, goal: u64, depth: Option[u32]) -> bool {
-    let both = g.direction == Undirected
+// How a side marks the vertices at a depth: with 1, 2 or 3 of its units in turn. Neighbors in an
+// undirected graph differ by at most one in depth, so that tells them apart.
+fn mark(side: Side, depth: u64) -> u8 noalloc {
+    int.truncate(depth % 3 + 1) * side.unit
+}
+
+// Add levels until one is empty or has more than the most vertices, and report whether the last
+// holds a vertex that the other side has marked. The source side stops at the first one.
+fn expand(g: Graph, mut seen: List[u8], mut near: Side, most: u64) -> bool noalloc {
+    let own = 3 * near.unit
+    let first = near.unit == 1
     let mut met = false
-    let start = near.start
-    let end = list.len(near.queue)
-    near.start = end
-    for head in start .. end {
-        if head + 16 < end {
-            list.prefetch(g.offsets, int.widen(near.queue[head + 16]))
-            list.prefetch(g.to, int.widen(g.offsets[near.queue[head + 8]]))
+    while !met {
+        let start = near.start
+        let end = list.len(near.queue)
+        if start == end || end - start > most {
+            return false
         }
-        let v = near.queue[head]
-        let mark = option.unwrap_or(depth, v + 1)
-        for w in list.slice(g.to, int.widen(g.offsets[v]), int.widen(g.offsets[int.widen(v) + 1])) {
-            if near.seen[w] {
-                continue
+        near.start = end
+        near.depth += 1
+        let mark = mark(near, near.depth)
+        // A wide level is spread over more memory than the cache holds.
+        let warm = if end - start > 1000 {
+            end - 16
+        } else {
+            0
+        }
+        for head in start .. end {
+            if head < warm {
+                list.prefetch(g.offsets, int.widen(near.queue[head + 16].vertex))
+                list.prefetch(g.to, int.widen(g.offsets[near.queue[head + 8].vertex]))
             }
-            near.seen[w] = true
-            near.marks[w] = mark
-            list.push(mut near.queue, w)
-            if int.widen(w) == goal || (both && far.seen[w]) {
-                if depth == None {
-                    return true
+            let v: u64 = int.widen(near.queue[head].vertex)
+            for w in list.slice(g.to, int.widen(g.offsets[v]), int.widen(g.offsets[v + 1])) {
+                let old = seen[w]
+                if old & own != 0 {
+                    continue
                 }
-                met = true
+                seen[w] = old | mark
+                // The queue has room for every vertex.
+                let _ = list.push_within(mut near.queue, Found(vertex: w, from: int.truncate(head)))
+                if old != 0 {
+                    if first {
+                        return true
+                    }
+                    met = true
+                }
             }
         }
     }
-    met
+    true
 }
 
-// The first of the shortest paths in the order of their vertices. Rows are sorted, so the source
-// side finds vertices in the order of their first paths. Undirected rows also lead back from the
-// target, and the side with fewer vertices in its last level goes next.
-fn route(g: Graph, source: u64, target: u64) -> Option[List[u64]] {
-    if source == target {
-        return Some([source])
-    }
-    let mut front = side(g, source, int.narrow(source + 1))
-    let mut back = side(g, target, 1)
-    let mut depth = 1u32
+type Meeting {
+    seen: List[u8],
+    front: Side,
+    back: Side,
+}
+
+// Search until the sides meet. Undirected rows also lead back from the target, and the side with
+// fewer vertices in its last level goes next.
+fn meet(g: Graph, source: u64, target: u64) -> Option[Meeting] {
+    let n = vertex_count(g)
+    let both = g.direction == Undirected
+    let mut seen = list.filled(n, 0u8)
+    let mut front = side(source, n, 1)
+    let mut back = side(
+        target,
+        if both {
+            n
+        } else {
+            0
+        },
+        4,
+    )
+    seen[source] = mark(front, 0)
+    seen[target] = mark(back, 0)
     loop {
         let ahead = list.len(front.queue) - front.start
         let behind = list.len(back.queue) - back.start
-        if ahead == 0 || behind == 0 {
+        if ahead == 0 || (both && behind == 0) {
             return None
         }
-        if g.direction == Directed || ahead <= behind {
-            if expand(g, mut front, back, target, None) {
-                break
-            }
+        let met = if !both {
+            expand(g, mut seen, mut front, MAX)
+        } else if ahead <= behind {
+            expand(g, mut seen, mut front, behind)
         } else {
-            depth += 1
-            if expand(g, mut back, front, source, Some(depth)) {
-                break
-            }
+            expand(g, mut seen, mut back, ahead - 1)
+        }
+        if met {
+            return Some(Meeting(seen: take seen, front: take front, back: take back))
         }
     }
-    let mut at = front.start
-    while !back.seen[front.queue[at]] {
-        at += 1
-    }
-    let middle: u64 = int.widen(front.queue[at])
-    let mut vertices: List[u64] = [middle]
-    let mut v = middle
-    while v != source {
-        v = int.widen(front.marks[v] - 1)
-        list.push(mut vertices, v)
-    }
-    list.reverse(mut vertices)
-    v = middle
-    for left in 1 .. back.marks[middle] {
-        let mut i = g.offsets[v]
-        while back.marks[g.to[i]] != back.marks[middle] - left {
-            i += 1
-        }
-        v = int.widen(g.to[i])
-        list.push(mut vertices, v)
-    }
-    Some(take vertices)
 }
 
 pub fn reachable(g: Graph, source: u64, target: u64) -> Result[bool, GraphError] {
     validate(g, source, target)?
-    Ok(route(g, source, target) != None)
+    Ok(source == target || option.is_some(meet(g, source, target)))
 }
 
 pub fn shortest_path_bfs(g: Graph, source: u64, target: u64) -> Result[Option[Path], GraphError] {
     validate(g, source, target)?
-    let Some(take vertices) = route(g, source, target) else {
+    if source == target {
+        return Ok(Some(Path(cost: 0, vertices: [source])))
+    }
+    let Some(Meeting(seen, front, back)) = meet(g, source, target) else {
         return Ok(None)
     }
-    Ok(Some(Path(cost: list.len(vertices) - 1, vertices: take vertices)))
-}
-
-// Vertices by cost, then ID. Those at the least open cost are in open. A later one waits in the
-// slot of the highest hexadecimal digit where its cost differs from the least, so slots are in
-// order of cost, and a vertex moves to a lower digit each time the least cost reaches its slot.
-type Frontier {
-    cost: u64,
-    open: IdSet,
-    waiting: IdSet,
-    slots: List[List[u32]],
-}
-
-fn add(mut frontier: Frontier, v: u32, cost: u64) {
-    let apart = cost ^ frontier.cost
-    if apart == 0 {
-        insert(mut frontier.open, int.widen(v))
-        return
+    // Rows are sorted, so the source side finds vertices in the order of their first paths.
+    let mut at = if back.depth == 0 {
+        list.len(front.queue) - 1
+    } else {
+        front.start
     }
-    let digit: u64 = (63 - int.widen(int.leading_zeros(apart))) / 4
-    let slot = 16 * digit + ((cost >> (4 * digit)) & 15)
-    while list.len(frontier.slots) <= slot {
-        list.push(mut frontier.slots, list.new())
+    while seen[front.queue[at].vertex] < back.unit {
+        at += 1
     }
-    if list.len(frontier.slots[slot]) == 0 {
-        insert(mut frontier.waiting, slot)
+    let mut v: u64 = int.widen(front.queue[at].vertex)
+    let cost = front.depth + back.depth
+    let mut vertices = list.filled(cost + 1, v)
+    let mut depth = front.depth
+    while depth != 0 {
+        depth -= 1
+        at = int.widen(front.queue[at].from)
+        vertices[depth] = int.widen(front.queue[at].vertex)
     }
-    list.push(mut frontier.slots[slot], v)
-}
-
-fn take_nearest(mut frontier: Frontier, g: Graph, distance: List[u64]) -> Option[u64] {
-    loop {
-        if let Some(v) = take_least(mut frontier.open) {
-            return Some(v)
+    depth = back.depth
+    while depth != 0 {
+        depth -= 1
+        let sought = mark(back, depth)
+        let mut i = g.offsets[v]
+        while seen[g.to[i]] & 12 != sought {
+            i += 1
         }
-        let Some(slot) = take_least(mut frontier.waiting) else {
+        v = int.widen(g.to[i])
+        vertices[cost - depth] = v
+    }
+    Ok(Some(Path(cost, vertices: take vertices)))
+}
+
+// Vertices by bucket, which is the cost less its low bits. A vertex waits in the slot of the
+// highest base-16 digit where its bucket differs from the current one, so slots are in order of
+// cost, and it moves to a lower digit when the current bucket reaches its slot.
+//
+// A slot is a chain of blocks of 16 words. The first word of a block is the end of the block
+// before it, and the others are vertices. A slot is known by its end, and an end of 0 is empty.
+type Later {
+    bucket: u64,
+    filled: Inline[u64, 16],
+    ends: Inline[u32, 256],
+    blocks: List[u32],
+    // The first block of those to use again. Each leads to the next.
+    spare: u32,
+}
+
+fn wait(mut later: Later, v: u32, bucket: u64) {
+    let digit: u64 = (63 - int.widen(int.leading_zeros(bucket ^ later.bucket))) / 4
+    let place = (bucket >> (4 * digit)) & 15
+    let slot = 16 * digit + place
+    later.filled[digit] |= 1u64 << place
+    let mut end = later.ends[slot]
+    if end % 16 == 0 {
+        let mut block = later.spare
+        if block == LAST {
+            block = int.narrow(list.len(later.blocks))
+            list.append(mut later.blocks, [0u32; 16])
+        } else {
+            later.spare = later.blocks[block]
+        }
+        later.blocks[block] = end
+        end = block + 1
+    }
+    later.blocks[end] = v
+    later.ends[slot] = end + 1
+}
+
+// Replace near with the least bucket. It may include vertices that have moved to an earlier one.
+fn advance(mut later: Later, mut near: List[u32], distance: List[u64], shift: u64) -> bool {
+    list.clear(mut near)
+    while list.len(near) == 0 {
+        let mut digit = 0u64
+        while later.filled[digit] == 0 {
+            digit += 1
+            if digit == 16 {
+                return false
+            }
+        }
+        let filled = later.filled[digit]
+        later.filled[digit] = filled & (filled - 1)
+        let place: u64 = int.widen(int.trailing_zeros(filled))
+        let low = 4 * digit
+        later.bucket = (((later.bucket >> low) & ~15u64) | place) << low
+        let slot = 16 * digit + place
+        let mut end = later.ends[slot]
+        later.ends[slot] = 0
+        while end != 0 {
+            let block = (end - 1) / 16 * 16
+            for i in block + 1 .. end {
+                let v = later.blocks[i]
+                let bucket = if digit == 0 {
+                    later.bucket
+                } else {
+                    distance[v] >> shift
+                }
+                if bucket == later.bucket {
+                    list.push(mut near, v)
+                } else if bucket > later.bucket {
+                    wait(mut later, v, bucket)
+                }
+            }
+            end = later.blocks[block]
+            later.blocks[block] = later.spare
+            later.spare = block
+        }
+    }
+    true
+}
+
+// The low bits of a cost to leave out of its bucket, from up to 16 arcs. Buckets are about as wide
+// as a usual weight divided by the usual number of arcs at the end of an arc, so that few arcs
+// stay within one. Light arcs may join most vertices, so a usual weight is at most 8 times the
+// least. None if one of the weights is zero.
+fn bucket_shift(g: Graph) -> Option[u64] {
+    let arcs = list.len(g.to)
+    let step = arcs / 16 + 1
+    let mut weights = 0u64
+    let mut least = 64u64
+    let mut degrees = 0u64
+    let mut count = 0u64
+    let mut i = 0u64
+    while i < arcs {
+        if g.weight[i] == 0 {
             return None
         }
-        let shift = slot / 16 * 4
-        frontier.cost = (((frontier.cost >> shift) & ~15u64) | (slot % 16)) << shift
-        // Each vertex moves to another slot or settled at a lower cost it had later.
-        let count = list.len(frontier.slots[slot])
-        for i in 0 .. count {
-            if i + 16 < count {
-                list.prefetch(distance, int.widen(frontier.slots[slot][i + 16]))
-            }
-            let v = frontier.slots[slot][i]
-            if distance[v] >= frontier.cost {
-                list.prefetch(g.offsets, int.widen(v))
-                add(mut frontier, v, distance[v])
-            }
-        }
-        list.clear(mut frontier.slots[slot])
+        let v = g.to[i]
+        let degree = g.offsets[int.widen(v) + 1] - g.offsets[v]
+        let bits: u64 = 64 - int.widen(int.leading_zeros(g.weight[i]))
+        weights += bits
+        least = order.min(least, bits)
+        degrees += 32 - int.widen(int.leading_zeros(degree))
+        count += 1
+        i += step
     }
+    let usual = order.min(weights, (least + 3) * count)
+    Some(int.saturating_sub(usual + 2 * count, degrees) / order.max(count, 1))
 }
 
 pub fn dijkstra(g: Graph, source: u64, target: u64) -> Result[Option[Path], GraphError] {
     validate(g, source, target)?
+    if source == target {
+        return Ok(Some(Path(cost: 0, vertices: [source])))
+    }
+    search(g, source, target, bucket_shift(g))
+}
+
+// Vertices settle in order of cost and then ID, and the predecessor of a vertex is the first to
+// settle of those that give its least cost.
+//
+// If all weights are positive, those all cost less than the vertex, so the predecessor is the one
+// with the least cost and ID. Then the vertices of a bucket can be scanned in any order, and
+// again if their cost falls. A vertex found through a weight of zero can settle after a higher ID
+// of the same cost, so without a shift each bucket is one cost and its vertices settle in order.
+// That scans an arc once, so it also takes over once the arcs scanned come to twice the graph's.
+fn search(
+    g: Graph,
+    source: u64,
+    target: u64,
+    shift: Option[u64],
+) -> Result[Option[Path], GraphError] {
+    let ordered = option.is_none(shift)
+    let shift = option.unwrap_or(shift, 0)
     let n = vertex_count(g)
     let unseen: u32 = int.narrow(n)
     let mut previous = list.filled(n, unseen)
     let mut distance = list.filled(n, MAX)
     previous[source] = int.narrow(source)
     distance[source] = 0
-    let mut frontier = Frontier(cost: 0, open: id_set(n), waiting: id_set(256), slots: list.new())
-    insert(mut frontier.open, source)
+    let mut later = Later(
+        bucket: 0,
+        filled: [0; 16],
+        ends: [0; 256],
+        blocks: list.with_capacity(256),
+        spare: LAST,
+    )
+    let mut near: List[u32] = list.with_capacity(n)
+    list.push(mut near, int.narrow(source))
+    let mut open = if ordered {
+        id_set(n)
+    } else {
+        IdSet(leaves: 0, first: MAX, words: list.new())
+    }
     let mut overflow = false
-    while let Some(v) = take_nearest(mut frontier, g, distance) {
-        let cost = frontier.cost
-        if v == target {
-            return Ok(Some(Path(cost, vertices: walk_back(previous, v))))
+    let mut budget = 2 * list.len(g.to)
+    loop {
+        let bucket = later.bucket
+        let mut head = 0u64
+        if ordered {
+            for v in near {
+                insert(mut open, int.widen(v))
+            }
         }
-        let start: u64 = int.widen(g.offsets[v])
-        let end: u64 = int.widen(g.offsets[v + 1])
-        let to = list.slice(g.to, start, end)
-        let weights = list.slice(g.weight, start, end)
-        for i in 0 .. list.len(to) {
-            let w = to[i]
-            let weight = weights[i]
-            if weight > MAX - cost {
-                overflow = true
+        loop {
+            let v = if ordered {
+                let Some(least) = take_least(mut open) else {
+                    break
+                }
+                least
+            } else {
+                if head == list.len(near) {
+                    break
+                }
+                if head + 8 < list.len(near) {
+                    let ahead = near[head + 8]
+                    list.prefetch(g.offsets, int.widen(ahead))
+                    list.prefetch(distance, int.widen(ahead))
+                    let soon: u64 = int.widen(g.offsets[near[head + 4]])
+                    list.prefetch(g.to, soon)
+                    list.prefetch(g.weight, soon)
+                }
+                head += 1
+                int.widen(near[head - 1])
+            }
+            let cost = distance[v]
+            if cost >> shift < bucket {
                 continue
             }
-            let candidate = cost + weight
-            if candidate < distance[w] || (candidate == MAX && previous[w] == unseen) {
+            let start: u64 = int.widen(g.offsets[v])
+            let end: u64 = int.widen(g.offsets[v + 1])
+            let to = list.slice(g.to, start, end)
+            let weights = list.slice(g.weight, start, end)
+            if list.len(to) > budget {
+                return search(g, source, target, None)
+            }
+            budget -= list.len(to)
+            for i in 0 .. list.len(to) {
+                let weight = weights[i]
+                let candidate = int.wrapping_add(cost, weight)
+                let w = to[i]
+                let best = distance[w]
+                if candidate > best || (ordered && candidate == best && best != MAX) {
+                    continue
+                }
+                if candidate < cost {
+                    overflow = true
+                    continue
+                }
+                if candidate == best && previous[w] != unseen {
+                    // The predecessor that settles first stays.
+                    let old = previous[w]
+                    let rival = distance[old]
+                    if ordered || rival < cost || (rival == cost && int.widen(old) <= v) {
+                        continue
+                    }
+                    previous[w] = int.narrow(v)
+                    continue
+                }
+                if weight == 0 && !ordered {
+                    return search(g, source, target, None)
+                }
                 previous[w] = int.narrow(v)
                 distance[w] = candidate
-                add(mut frontier, w, candidate)
+                let next = candidate >> shift
+                if next == bucket {
+                    if ordered {
+                        insert(mut open, int.widen(w))
+                    } else {
+                        list.push(mut near, w)
+                    }
+                } else if next != best >> shift || best == MAX {
+                    wait(mut later, w, next)
+                }
             }
         }
+        if previous[target] != unseen && distance[target] >> shift <= bucket {
+            break
+        }
+        if !advance(mut later, mut near, distance, shift) {
+            // A discarded detour matters only if every path to the target overflowed.
+            if overflow && reachable(g, source, target)? {
+                return Error(DistanceOverflow)
+            }
+            return Ok(None)
+        }
     }
-    // A discarded detour matters only if every path to the target overflowed.
-    if overflow && reachable(g, source, target)? {
-        return Error(DistanceOverflow)
-    }
-    Ok(None)
-}
-
-fn walk_back(previous: List[u32], target: u64) -> List[u64] {
-    let mut vertices: List[u64] = [target]
+    let mut count = 1u64
     let mut v = target
-    while int.widen(previous[v]) != v {
+    while v != source {
         v = int.widen(previous[v])
-        list.push(mut vertices, v)
+        count += 1
     }
-    list.reverse(mut vertices)
-    take vertices
+    let mut vertices = list.filled(count, source)
+    v = target
+    while v != source {
+        count -= 1
+        vertices[count] = v
+        v = int.widen(previous[v])
+    }
+    Ok(Some(Path(cost: distance[target], vertices: take vertices)))
 }
 
 // Keep completed rows and switch to packed propagation after at most 8n extra arc scans.

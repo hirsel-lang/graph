@@ -79,9 +79,12 @@ Dijkstra also queues 4 bytes per successful relaxation.
 
 `shortest_path_bfs` and `reachable` search an undirected graph from both ends,
 and a directed graph from the source, because no reverse arcs are stored.
-Dijkstra keeps vertices in buckets by path cost, and a 64-way bitmap tree puts
-those of equal cost in vertex order. Topological order keeps its ready vertices
-in the same kind of tree.
+Dijkstra keeps vertices in buckets by path cost. It takes the width of a bucket
+from a sample of the weights, and may scan a vertex again if its cost falls
+within a bucket. If it meets a weight of zero, or has scanned twice the arcs of
+the graph, it starts again with one cost per bucket and a 64-way bitmap tree
+that puts vertices of equal cost in order. Topological order keeps its ready
+vertices in the same kind of tree.
 
 Closure runs a BFS per vertex and stores n² booleans. The caller's Hirsel
 root limit still applies to all allocations.
