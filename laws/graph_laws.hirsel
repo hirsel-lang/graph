@@ -237,100 +237,7 @@ fn parallel_arcs_and_undirected_cycles() -> Result[(), String] {
     Ok(())
 }
 
-@test
-fn shortest_paths_are_stable_under_edge_permutations() -> Result[(), String] {
-    let mut edges: List[graph.Edge] = [e(0, 2), e(2, 3), e(1, 3), e(0, 1)]
-    let expected = graph.Path(cost: 2, vertices: [0, 1, 3])
-    for _ in 0u64 .. 2 {
-        let g = fixture(4, Directed, edges)
-        if graph.shortest_path_bfs(g, 0, 3) != Ok(Some(clone(expected)))
-            || graph.dijkstra(g, 0, 3) != Ok(Some(clone(expected))) {
-            return Error("diamond ties depend on input order")
-        }
-        list.reverse(mut edges)
-    }
-    Ok(())
-}
-
-@test
-fn unit_weight_distances_and_unreachable_target() -> Result[(), String] {
-    let g = fixture(
-        9,
-        Directed,
-        [e(0, 1), e(1, 2), e(2, 3), e(3, 0), e(4, 5), e(1, 4), e(5, 6), e(6, 7), e(7, 4)],
-    )
-    let distances: List[u64] = [3, 0, 1, 2, 1, 2, 3, 4]
-    for v in 0 .. list.len(distances) {
-        let Ok(Some(path)) = graph.dijkstra(g, 1, v) else {
-            return Error("missing route")
-        }
-        if path.cost != distances[v]
-            || path.vertices[0] != 1
-            || path.vertices[path.cost] != v
-            || graph.shortest_path_bfs(g, 1, v) != Ok(Some(path)) {
-            return Error("wrong unit distance or reconstructed path")
-        }
-    }
-    if graph.dijkstra(g, 1, 8) != Ok(None) || graph.shortest_path_bfs(g, 1, 8) != Ok(None) {
-        return Error("invented a route to an isolated vertex")
-    }
-    Ok(())
-}
-
-@test
-fn zero_cost_cycles_and_improved_distances() -> Result[(), String] {
-    let g = fixture(
-        5,
-        Directed,
-        [
-            w(0, 1, 8),
-            w(0, 2, 2),
-            w(2, 1, 0),
-            w(1, 2, 0),
-            w(1, 3, 7),
-            w(1, 3, 2),
-            w(0, 3, 9),
-            w(3, 4, 6),
-        ],
-    )
-    if graph.dijkstra(g, 0, 4) != Ok(Some(graph.Path(cost: 10, vertices: [0, 2, 1, 3, 4])))
-        || graph.shortest_path_bfs(g, 0, 4) != Ok(Some(graph.Path(cost: 2, vertices: [0, 3, 4]))) {
-        return Error("minimum cost differs from minimum hops")
-    }
-    // One zero weight among many arcs. Vertex 1 has the cost of 2 and 3 but is found through 3, so
-    // 2 settles before it.
-    let mut edges: List[graph.Edge] = [w(0, 2, 5), w(0, 3, 5), w(3, 1, 0), w(1, 4, 5), w(2, 4, 5)]
-    for i in 0u64 .. 1000 {
-        list.push(mut edges, w(5 + i, 6 + i, 5))
-    }
-    let lone = fixture(1006, Directed, edges)
-    if graph.dijkstra(lone, 0, 4) != Ok(Some(graph.Path(cost: 10, vertices: [0, 2, 4]))) {
-        return Error("a vertex found through a zero weight settled too early")
-    }
-    // The heavy arc reaches 1 first, and the detour through 2 then lowers it.
-    let detour = fixture(4, Directed, [w(0, 1, 15), w(0, 2, 4), w(2, 1, 4), w(1, 3, 4)])
-    if graph.dijkstra(detour, 0, 3) != Ok(Some(graph.Path(cost: 12, vertices: [0, 2, 1, 3]))) {
-        return Error("a lower cost did not reach the vertices beyond")
-    }
-    Ok(())
-}
-
 const MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
-
-@test
-fn overflow_only_refuses_an_unrepresentable_optimum() -> Result[(), String] {
-    let g = fixture(4, Directed, [w(0, 1, MAX), e(1, 2)])
-    if graph.dijkstra(g, 0, 1) != Ok(Some(graph.Path(cost: MAX, vertices: [0, 1])))
-        || graph.dijkstra(g, 0, 2) != Error(DistanceOverflow)
-        || graph.dijkstra(g, 0, 3) != Ok(None) {
-        return Error("maximum, overflow and unreachable are distinct")
-    }
-    let detour = fixture(4, Directed, [w(0, 1, MAX - 1), w(1, 3, 2), w(0, 2, MAX), w(2, 3, 0)])
-    if graph.dijkstra(detour, 0, 3) != Ok(Some(graph.Path(cost: MAX, vertices: [0, 2, 3]))) {
-        return Error("overflowing detour hid a representable path")
-    }
-    Ok(())
-}
 
 @test
 fn invalid_vertices_and_resource_limits() -> Result[(), String] {
@@ -552,33 +459,105 @@ fn first_route(g: graph.Graph, source: u64, target: u64, hops: List[u64]) -> Opt
     Some(graph.Path(cost: hops[source], vertices: take vertices))
 }
 
-// Settles the least open cost and vertex by a full scan. Returns costs and predecessors.
-fn settled(n: u64, arcs: List[graph.Edge], source: u64) -> (List[u64], List[u64]) {
-    let mut cost: List[u64] = list.new()
-    list.fill(mut cost, n, MAX)
+// Settles the least open cost and vertex by a full scan, and the first arc to give a vertex its
+// least cost stays. Returns a path to each vertex, or none if every path overflows.
+fn settled(n: u64, arcs: List[graph.Edge], source: u64) -> List[Option[graph.Path]] {
+    let mut cost = list.filled(n, MAX)
+    let mut previous = list.filled(n, n)
+    let mut done = list.filled(n, false)
+    let mut paths: List[Option[graph.Path]] = list.new()
+    for _ in 0 .. n {
+        list.push(mut paths, None)
+    }
     cost[source] = 0
-    let mut previous: List[u64] = list.new()
-    list.fill(mut previous, n, source)
-    let mut done: List[bool] = list.new()
-    list.fill(mut done, n, false)
+    previous[source] = source
     loop {
         let mut v = n
         for u in 0 .. n {
-            if !done[u] && cost[u] != MAX && (v == n || cost[u] < cost[v]) {
+            if !done[u] && previous[u] != n && (v == n || cost[u] < cost[v]) {
                 v = u
             }
         }
         if v == n {
-            return (take cost, take previous)
+            return take paths
         }
         done[v] = true
+        let mut vertices: List[u64] = [v]
+        let mut at = v
+        while at != source {
+            at = previous[at]
+            list.push(mut vertices, at)
+        }
+        list.reverse(mut vertices)
+        paths[v] = Some(graph.Path(cost: cost[v], vertices: take vertices))
         for arc in arcs {
-            if arc.from == v && cost[v] + arc.weight < cost[arc.to] {
+            if arc.from != v || arc.weight > MAX - cost[v] {
+                continue
+            }
+            if cost[v] + arc.weight < cost[arc.to] || previous[arc.to] == n {
                 cost[arc.to] = cost[v] + arc.weight
                 previous[arc.to] = v
             }
         }
     }
+}
+
+fn roll(mut seed: u64, sides: u64) -> u64 {
+    seed = seed * 48271 % 2147483647
+    seed / 32 % sides
+}
+
+@test
+fn small_graphs_match_a_textbook_dijkstra() -> Result[(), String] {
+    let mut seed = 27u64
+    for round in 0u64 .. 30000 {
+        let n = 2 + roll(mut seed, 7)
+        let both = roll(mut seed, 2) == 0
+        let kinds = roll(mut seed, 7)
+        let mut edges: List[graph.Edge] = list.new()
+        let mut arcs: List[graph.Edge] = list.new()
+        for _ in 0 .. 1 + roll(mut seed, 3 * n) {
+            let from = roll(mut seed, n)
+            let to = roll(mut seed, n)
+            let kind = if kinds == 6 {
+                roll(mut seed, 6)
+            } else {
+                kinds
+            }
+            let weight = match kind {
+                0 => roll(mut seed, 3),
+                1 => 1 + roll(mut seed, 4),
+                2 => 1 + roll(mut seed, 1000),
+                3 => 1u64 << roll(mut seed, 64),
+                4 => (1u64 << 63) - roll(mut seed, 2),
+                _ => MAX - roll(mut seed, 3),
+            }
+            list.push(mut edges, w(from, to, weight))
+            list.push(mut arcs, w(from, to, weight))
+            if both {
+                list.push(mut arcs, w(to, from, weight))
+            }
+        }
+        let direction = if both {
+            graph.Undirected
+        } else {
+            graph.Directed
+        }
+        let g = fixture(n, direction, edges)
+        let hops = relaxed(n, both, edges, 0, true)
+        let paths = settled(n, arcs, 0)
+        for target in 0 .. n {
+            let expected = if paths[target] == None && hops[target] != MAX {
+                Error(graph.DistanceOverflow)
+            } else {
+                Ok(clone(paths[target]))
+            }
+            if graph.dijkstra(g, 0, target) != expected {
+                return Error("round \(round), target \(target)")
+            }
+        }
+    }
+    Ok(())
 }
 
 @test
@@ -620,24 +599,13 @@ fn kronecker_routes_keep_cost_and_tie_order() -> Result[(), String] {
         }
         let g = fixture(n, direction, weighted)
         for source in [0u64, 37u64] {
-            let (costs, previous) = settled(n, arcs, source)
+            let paths = settled(n, arcs, source)
             for target in 0 .. n {
                 let hops = relaxed(n, both, reversed, target, true)
                 let shortest = first_route(g, source, target, hops)
                 assert(graph.reachable(g, source, target) == Ok(shortest != None))
                 assert(graph.shortest_path_bfs(g, source, target) == Ok(take shortest))
-                let mut cheapest: Option[graph.Path] = None
-                if costs[target] != MAX {
-                    let mut vertices: List[u64] = [target]
-                    let mut v = target
-                    while v != source {
-                        v = previous[v]
-                        list.push(mut vertices, v)
-                    }
-                    list.reverse(mut vertices)
-                    cheapest = Some(graph.Path(cost: costs[target], vertices: take vertices))
-                }
-                assert(graph.dijkstra(g, source, target) == Ok(take cheapest))
+                assert(graph.dijkstra(g, source, target) == Ok(clone(paths[target])))
             }
         }
     }

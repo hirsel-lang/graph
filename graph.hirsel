@@ -801,7 +801,8 @@ fn bucket_shift(g: Graph) -> Option[u64] {
         i += step
     }
     let usual = order.min(weights, (least + 3) * count)
-    Some(int.saturating_sub(usual + 2 * count, degrees) / order.max(count, 1))
+    // A cost has 64 bits, and heavy arcs to vertices without arcs would leave out more.
+    Some(order.min(int.saturating_sub(usual + 2 * count, degrees) / order.max(count, 1), 63))
 }
 
 pub fn dijkstra(g: Graph, source: u64, target: u64) -> Result[Option[Path], GraphError] {
