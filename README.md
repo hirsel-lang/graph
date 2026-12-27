@@ -81,10 +81,11 @@ Dijkstra also queues 4 bytes per successful relaxation.
 and a directed graph from the source, because no reverse arcs are stored.
 Dijkstra keeps vertices in buckets by path cost. It takes the width of a bucket
 from a sample of the weights, and may scan a vertex again if its cost falls
-within a bucket. If it meets a weight of zero, or has scanned twice the arcs of
-the graph, it starts again with one cost per bucket and a 64-way bitmap tree
-that puts vertices of equal cost in order. Topological order keeps its ready
-vertices in the same kind of tree.
+within a bucket. A bucket with a large share of the vertices is scanned in order
+of ID, which follows the order of memory. If it meets a weight of zero, or has
+scanned twice the arcs of the graph, it starts again with one cost per bucket
+and a 64-way bitmap tree that puts vertices of equal cost in order. Topological
+order keeps its ready vertices in the same kind of tree.
 
 Closure runs a BFS per vertex and stores n² booleans. The caller's Hirsel
 root limit still applies to all allocations.

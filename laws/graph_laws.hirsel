@@ -611,3 +611,35 @@ fn kronecker_routes_keep_cost_and_tie_order() -> Result[(), String] {
     }
     Ok(())
 }
+
+// Most vertices are about 1000 from the source. Light arcs lead to the others and make many ties.
+@test
+fn full_buckets_match_a_textbook_dijkstra() -> Result[(), String] {
+    let n = 2001u64
+    let mut seed = 27u64
+    for costs in 1u64 .. 4 {
+        let mut arcs: List[graph.Edge] = list.new()
+        for v in 1 .. n {
+            let direct = roll(mut seed, 3) != 0
+            if direct {
+                list.push(mut arcs, w(0, v, 1000 + roll(mut seed, costs)))
+            }
+            let light = if direct {
+                1u64
+            } else {
+                4
+            }
+            for _ in 0 .. light {
+                list.push(mut arcs, w(v, 1 + roll(mut seed, n - 1), 1 + roll(mut seed, 4)))
+            }
+        }
+        let paths = settled(n, arcs, 0)
+        let g = fixture(n, graph.Directed, arcs)
+        for target in 0 .. n {
+            if graph.dijkstra(g, 0, target) != Ok(clone(paths[target])) {
+                return Error("costs \(costs), target \(target)")
+            }
+        }
+    }
+    Ok(())
+}

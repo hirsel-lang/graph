@@ -805,6 +805,31 @@ fn bucket_shift(g: Graph) -> Option[u64] {
     Some(order.min(int.saturating_sub(usual + 2 * count, degrees) / order.max(count, 1), 63))
 }
 
+// Put the vertices of a full bucket in order of ID, so that a scan reads their rows and costs from
+// the start of memory to the end. True if they all have one cost, so that they also settle in that
+// order.
+fn sort_ids(mut near: List[u32], distance: List[u64]) -> bool {
+    let n = list.len(distance)
+    let cost = distance[near[0]]
+    let mut alike = true
+    let mut held = list.filled(n / 64 + 1, 0u64)
+    for v in near {
+        let id: u64 = int.widen(v)
+        held[id / 64] |= 1u64 << (id % 64)
+    }
+    list.clear(mut near)
+    for i in 0 .. list.len(held) {
+        let mut left = held[i]
+        while left != 0 {
+            let v = 64 * i + int.widen(int.trailing_zeros(left))
+            alike = alike && distance[v] == cost
+            list.push(mut near, int.narrow(v))
+            left &= left - 1
+        }
+    }
+    alike
+}
+
 pub fn dijkstra(g: Graph, source: u64, target: u64) -> Result[Option[Path], GraphError] {
     validate(g, source, target)?
     if source == target {
@@ -849,6 +874,9 @@ fn search(
     } else {
         IdSet(leaves: 0, first: MAX, words: list.new())
     }
+    // How many vertices at the start of near settle in the order they have there. An ordered search
+    // leaves both this and the place in near at zero, so its vertices always do.
+    let mut alike = 0u64
     let mut overflow = false
     let mut budget = 2 * list.len(g.to)
     loop {
@@ -897,18 +925,21 @@ fn search(
                 let candidate = int.wrapping_add(cost, weight)
                 let w = to[i]
                 let best = distance[w]
-                if candidate > best || (ordered && candidate == best && best != MAX) {
+                if candidate > best {
                     continue
                 }
                 if candidate < cost {
                     overflow = true
                     continue
                 }
-                if candidate == best && previous[w] != unseen {
+                if candidate == best && (best != MAX || previous[w] != unseen) {
                     // The predecessor that settles first stays.
+                    if head <= alike {
+                        continue
+                    }
                     let old = previous[w]
                     let rival = distance[old]
-                    if ordered || rival < cost || (rival == cost && int.widen(old) <= v) {
+                    if rival < cost || (rival == cost && int.widen(old) <= v) {
                         continue
                     }
                     previous[w] = int.narrow(v)
@@ -940,6 +971,11 @@ fn search(
                 return Error(DistanceOverflow)
             }
             return Ok(None)
+        }
+        alike = if !ordered && list.len(near) > n / 32 + 1024 && sort_ids(mut near, distance) {
+            list.len(near)
+        } else {
+            0
         }
     }
     let mut count = 1u64
