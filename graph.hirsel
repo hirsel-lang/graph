@@ -531,8 +531,10 @@ fn validate(g: Graph, source: u64, target: u64) -> Result[(), GraphError] {
 }
 
 // One end of a two-ended search. The queue holds the vertices found, level by level, and the last
-// level starts at start. A mark is 0 before its vertex is found.
+// level starts at start. Each arc reads seen, a quarter of the size of the marks; only a vertex
+// that is set there has a mark.
 type Side {
+    seen: List[bool],
     marks: List[u32],
     queue: List[u32],
     start: u64,
@@ -542,9 +544,11 @@ fn side(g: Graph, root: u64, mark: u32) -> Side {
     let n = vertex_count(g)
     let mut marks = list.filled(n, 0u32)
     marks[root] = mark
+    let mut seen = list.filled(n, false)
+    seen[root] = true
     let mut queue: List[u32] = list.with_capacity(n)
     list.push(mut queue, int.narrow(root))
-    Side(marks: take marks, queue: take queue, start: 0)
+    Side(seen: take seen, marks: take marks, queue: take queue, start: 0)
 }
 
 // Add the next level and report whether it holds a vertex of the other side. The source side
@@ -564,12 +568,13 @@ fn expand(g: Graph, mut near: Side, far: Side, goal: u64, depth: Option[u32]) ->
         let v = near.queue[head]
         let mark = option.unwrap_or(depth, v + 1)
         for w in list.slice(g.to, int.widen(g.offsets[v]), int.widen(g.offsets[int.widen(v) + 1])) {
-            if near.marks[w] != 0 {
+            if near.seen[w] {
                 continue
             }
+            near.seen[w] = true
             near.marks[w] = mark
             list.push(mut near.queue, w)
-            if int.widen(w) == goal || (both && far.marks[w] != 0) {
+            if int.widen(w) == goal || (both && far.seen[w]) {
                 if depth == None {
                     return true
                 }
@@ -608,7 +613,7 @@ fn route(g: Graph, source: u64, target: u64) -> Option[List[u64]] {
         }
     }
     let mut at = front.start
-    while back.marks[front.queue[at]] == 0 {
+    while !back.seen[front.queue[at]] {
         at += 1
     }
     let middle: u64 = int.widen(front.queue[at])
