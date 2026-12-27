@@ -62,6 +62,19 @@ fn kahn_always_takes_the_smallest_ready_index() -> Result[(), String] {
     if !graph.has_cycle(cyclic) || graph.topological_order(cyclic) != Error(Cycle) {
         return Error("back edge must invalidate the order")
     }
+    let n = 5000u64
+    let mut star: List[graph.Edge] = list.new()
+    let mut odd_then_even: List[u64] = list.new()
+    for i in 0 .. n / 2 {
+        list.push(mut star, e(n - 1, 2 * i))
+        list.push(mut odd_then_even, 2 * i + 1)
+    }
+    for i in 0 .. n / 2 {
+        list.push(mut odd_then_even, 2 * i)
+    }
+    if graph.topological_order(fixture(n, Directed, star)) != Ok(take odd_then_even) {
+        return Error("a frontier that empties must fill again from its least vertex")
+    }
     Ok(())
 }
 
@@ -120,7 +133,8 @@ fn tarjan_emits_sinks_first_and_condenses_parallel_crossings() -> Result[(), Str
     let Ok(row) = graph.neighbors(result.dag, 1) else {
         return Error("missing component")
     }
-    if row != [w(1, 0, 0)]
+    if row.to != [0]
+        || row.weight != [0]
         || graph.dijkstra(result.dag, 2, 0) != Ok(Some(graph.Path(cost: 1, vertices: [2, 1, 0]))) {
         return Error("wrong crossing weight")
     }
@@ -176,7 +190,8 @@ fn diamond_and_edges_into_finished_components() -> Result[(), String] {
 fn deep_chain_then_back_edge() -> Result[(), String] {
     let n = 50000u64
     let mut edges: List[graph.Edge] = list.with_capacity(n)
-    for v in 1 .. n {
+    for i in 1 .. n {
+        let v = 1 + 7 * i % (n - 1)
         list.push(mut edges, e(v - 1, v))
     }
     let path = graph.strongly_connected(fixture(n, Directed, edges))
@@ -213,7 +228,8 @@ fn parallel_arcs_and_undirected_cycles() -> Result[(), String] {
     let Ok(row) = graph.neighbors(g, 0) else {
         return Error("first row refused")
     }
-    if row != [e(0, 1), e(0, 1), w(0, 1, 9), e(0, 2)]
+    if row.to != [1, 1, 1, 2]
+        || row.weight != [1, 1, 9, 1]
         || graph.topological_order(g) != Ok([0, 1, 2])
         || graph.has_cycle(g) {
         return Error("parallel arcs must be preserved and discharged separately")
@@ -306,6 +322,10 @@ fn invalid_vertices_and_resource_limits() -> Result[(), String] {
     let limits = graph.Limits(max_vertices: 2, max_arcs: 1)
     let Error(VertexLimit) = graph.build(MAX, Directed, [], limits) else {
         return Error("vertex capacity")
+    }
+    let widest = graph.Limits(max_vertices: MAX, max_arcs: MAX)
+    let Error(VertexLimit) = graph.build(1u64 << 32, Directed, [], widest) else {
+        return Error("vertex IDs are 32 bits wide")
     }
     let Error(ArcLimit) = graph.build(2, Directed, [e(0, 1), e(0, 1)], limits) else {
         return Error("parallel arc capacity")
@@ -518,9 +538,9 @@ fn check_route(
             fail("path left the graph")
         }
         let mut best = MAX
-        for edge in row {
-            if edge.to == path.vertices[i] && edge.weight < best {
-                best = edge.weight
+        for j in 0 .. list.len(row.to) {
+            if int.widen(row.to[j]) == path.vertices[i] && row.weight[j] < best {
+                best = row.weight[j]
             }
         }
         assert(best != MAX)
@@ -536,9 +556,19 @@ fn check_route(
 @test
 fn kronecker_routes_match_edge_relaxation() -> Result[(), String] {
     let n = 256u64
-    let edges = kronecker(8, 8, 27)
-    let directions: List[(graph.Direction, bool)] = [(Directed, false), (Undirected, true)]
-    for (direction, both) in directions {
+    let light = kronecker(8, 8, 27)
+    let mut heavy: List[graph.Edge] = list.new()
+    for edge in light {
+        list.push(mut heavy, w(edge.from, edge.to, edge.weight << 48))
+    }
+    let cases: List[
+        (graph.Direction, bool, List[graph.Edge]),
+    ] = [
+        (Directed, false, clone(light)),
+        (Undirected, true, clone(light)),
+        (Undirected, true, clone(heavy)),
+    ]
+    for (direction, both, edges) in cases {
         let g = fixture(n, direction, edges)
         for source in [0u64, 37u64] {
             let hops = relaxed(n, both, edges, source, true)

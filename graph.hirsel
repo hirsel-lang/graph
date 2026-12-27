@@ -15,8 +15,16 @@ pub type Edge: ordered + key {
 
 pub opaque type Graph {
     direction: Direction,
-    offsets: List[u64],
-    arcs: List[Edge],
+    offsets: List[u32],
+    to: List[u32],
+    weight: List[u64],
+    heaviest: u64,
+}
+
+/// One outgoing row. Arc i leads to to[i] and has weight weight[i].
+pub scoped type Neighbors {
+    to: View[List[u32]],
+    weight: View[List[u64]],
 }
 
 pub type GraphError: key =
@@ -45,42 +53,48 @@ pub type Path: key {
 
 const MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
-fn compress(n: u64, direction: Direction, take arcs: List[Edge], merge: bool) -> Graph {
-    list.sort_ordered(mut arcs)
-    let mut offsets: List[u64] = list.with_capacity(n + 1)
-    let mut read = 0u64
-    let mut write = 0u64
-    for v in 0 .. n {
-        list.push(mut offsets, write)
-        while read < list.len(arcs) && arcs[read].from == v {
-            let edge = arcs[read]
-            read += 1
-            if merge && write > offsets[v] && arcs[write - 1].to == edge.to {
-                continue
-            }
-            arcs[write] = edge
-            write += 1
-        }
-    }
-    list.push(mut offsets, write)
-    list.truncate(mut arcs, write)
-    Graph(direction, offsets: take offsets, arcs: take arcs)
+const MAX32: u64 = 0xFFFF_FFFF
+
+type Arc {
+    ends: u64,
+    weight: u64,
 }
 
-/// Limits count stored arcs. An undirected non-loop uses two arcs.
-pub fn build(
+fn prefix_sums(mut counts: List[u32], start: u64, end: u64) noalloc {
+    let mut sum = 0u32
+    for i in start .. end {
+        let count = counts[i]
+        counts[i] = sum
+        sum += count
+    }
+}
+
+// Stable radix passes over both endpoints, least significant digit first. A digit has at most
+// 11 bits, so its counters stay in the nearest cache whatever the size of the graph.
+fn construct(
     n: u64,
     direction: Direction,
     edges: List[Edge],
     limits: Limits,
+    merge: bool,
 ) -> Result[Graph, GraphError] {
-    if n > limits.max_vertices || n >= MAX / 8 {
+    if n > limits.max_vertices || n > MAX32 {
         return Error(VertexLimit)
     }
+    let most = order.min(limits.max_arcs, MAX32)
     let mut size = list.len(edges)
-    if size > limits.max_arcs {
+    if size > most {
         return Error(ArcLimit)
     }
+    let both = direction == Undirected
+    let bits: u64 = 64 - int.widen(int.leading_zeros(n | 1))
+    let digits = (bits + 10) / 11
+    let width = (bits + digits - 1) / digits
+    let radix = 1u64 << width
+    let mask = radix - 1
+    let half = digits * radix
+    let mut counts = list.filled(2 * half, 0u32)
+    let mut heaviest = 0u64
     for edge in edges {
         if edge.from >= n {
             return Error(InvalidVertex(edge.from))
@@ -88,21 +102,146 @@ pub fn build(
         if edge.to >= n {
             return Error(InvalidVertex(edge.to))
         }
-        if direction == Undirected && edge.from != edge.to {
-            if size == limits.max_arcs {
+        let mirrored = both && edge.from != edge.to
+        if mirrored {
+            if size == most {
                 return Error(ArcLimit)
             }
             size += 1
         }
-    }
-    let mut arcs: List[Edge] = list.with_capacity(size)
-    for edge in edges {
-        list.push(mut arcs, edge)
-        if direction == Undirected && edge.from != edge.to {
-            list.push(mut arcs, Edge(from: edge.to, to: edge.from, weight: edge.weight))
+        if edge.weight > heaviest {
+            heaviest = edge.weight
+        }
+        let mut to = edge.to
+        let mut from = edge.from
+        let mut base = 0u64
+        while base < half {
+            counts[base + (to & mask)] += 1
+            if mirrored || !both {
+                counts[half + base + (from & mask)] += 1
+            }
+            to >>= width
+            from >>= width
+            base += radix
         }
     }
-    Ok(compress(n, direction, take arcs, false))
+    if both {
+        for i in 0 .. half {
+            let total = counts[i] + counts[half + i]
+            counts[i] = total
+            counts[half + i] = total
+        }
+    }
+    for digit in 0 .. 2 * digits {
+        prefix_sums(mut counts, digit * radix, (digit + 1) * radix)
+    }
+    let mut arcs = list.filled(size, Arc(ends: 0, weight: 0))
+    for edge in edges {
+        let at = counts[edge.to & mask]
+        counts[edge.to & mask] = at + 1
+        arcs[at] = Arc(ends: (edge.from << 32) | edge.to, weight: edge.weight)
+        if both && edge.from != edge.to {
+            let mirror = counts[edge.from & mask]
+            counts[edge.from & mask] = mirror + 1
+            arcs[mirror] = Arc(ends: (edge.to << 32) | edge.from, weight: edge.weight)
+        }
+    }
+    let mut sorted = list.filled(size, Arc(ends: 0, weight: 0))
+    for digit in 1 .. 2 * digits {
+        let shift = if digit < digits {
+            digit * width
+        } else {
+            32 + (digit - digits) * width
+        }
+        scatter(arcs, mut sorted, mut counts, digit * radix, shift, mask)
+        let previous = take arcs
+        arcs = take sorted
+        sorted = take previous
+    }
+    Ok(columns(n, direction, arcs, heaviest, merge))
+}
+
+fn scatter(
+    arcs: List[Arc],
+    mut sorted: List[Arc],
+    mut counts: List[u32],
+    base: u64,
+    shift: u64,
+    mask: u64,
+) noalloc {
+    for arc in arcs {
+        let digit = base + ((arc.ends >> shift) & mask)
+        let at = counts[digit]
+        counts[digit] = at + 1
+        sorted[at] = arc
+    }
+}
+
+fn columns(n: u64, direction: Direction, arcs: List[Arc], heaviest: u64, merge: bool) -> Graph {
+    let size = list.len(arcs)
+    let mut offsets = list.filled(n + 1, 0u32)
+    let mut to = list.filled(size, 0u32)
+    let mut weight = list.filled(size, 0u64)
+    let mut last = MAX
+    let mut parallel = false
+    let mut row = 0u64
+    let mut at = 0u64
+    for arc in arcs {
+        if arc.ends == last {
+            if merge {
+                weight[at - 1] = order.min(weight[at - 1], arc.weight)
+                continue
+            }
+            parallel = true
+        }
+        last = arc.ends
+        while row <= arc.ends >> 32 {
+            offsets[row] = int.truncate(at)
+            row += 1
+        }
+        to[at] = int.truncate(arc.ends)
+        weight[at] = arc.weight
+        at += 1
+    }
+    for v in row .. n + 1 {
+        offsets[v] = int.truncate(at)
+    }
+    list.truncate(mut to, at)
+    list.truncate(mut weight, at)
+    if parallel {
+        order_parallel(offsets, to, mut weight)
+    }
+    Graph(direction, offsets: take offsets, to: take to, weight: take weight, heaviest)
+}
+
+fn order_parallel(offsets: List[u32], to: List[u32], mut weight: List[u64]) {
+    for v in 0 .. list.len(offsets) - 1 {
+        let end: u64 = int.widen(offsets[v + 1])
+        let mut start: u64 = int.widen(offsets[v])
+        while start < end {
+            let mut next = start + 1
+            while next < end && to[next] == to[start] {
+                next += 1
+            }
+            if next - start > 1 {
+                let mut run = clone(list.slice(weight, start, next))
+                list.sort_ordered(mut run)
+                list.copy_from_slice(mut weight, start, run)
+            }
+            start = next
+        }
+    }
+}
+
+/// Limits count stored arcs. An undirected non-loop uses two arcs.
+/// A graph holds at most 2^32 - 1 vertices and as many arcs, whatever the limits say.
+pub fn build(
+    n: u64,
+    direction: Direction,
+    edges: List[Edge],
+    limits: Limits,
+) -> Result[Graph, GraphError] {
+    construct(n, direction, edges, limits, false)
 }
 
 pub fn vertex_count(g: Graph) -> u64 {
@@ -110,14 +249,68 @@ pub fn vertex_count(g: Graph) -> u64 {
 }
 
 pub fn arc_count(g: Graph) -> u64 {
-    list.len(g.arcs)
+    list.len(g.to)
 }
 
-pub fn neighbors(g: Graph, v: u64) -> Result[View[List[Edge]], GraphError] in g {
+pub fn neighbors(g: Graph, v: u64) -> Result[Neighbors, GraphError] in g {
     if v >= vertex_count(g) {
         return Error(InvalidVertex(v))
     }
-    Ok(list.slice(g.arcs, g.offsets[v], g.offsets[v + 1]))
+    let start: u64 = int.widen(g.offsets[v])
+    let end: u64 = int.widen(g.offsets[v + 1])
+    Ok(Neighbors(to: list.slice(g.to, start, end), weight: list.slice(g.weight, start, end)))
+}
+
+// A set of vertices as a complete tree of 64-way bitmaps. The children of word i start at
+// 64i + 1, and its bits say which of them are not empty. The leaves hold the vertices.
+type VertexSet {
+    leaves: u64,
+    words: List[u64],
+}
+
+fn vertex_set(n: u64) -> VertexSet {
+    let mut leaves = 0u64
+    let mut width = 1u64
+    while width * 64 < n {
+        leaves += width
+        width *= 64
+    }
+    VertexSet(leaves, words: list.filled(leaves + n / 64 + 1, 0u64))
+}
+
+fn insert(mut set: VertexSet, v: u64) noalloc {
+    let mut word = set.leaves + v / 64
+    let mut bit = v % 64
+    loop {
+        let old = set.words[word]
+        set.words[word] = old | (1u64 << bit)
+        if old != 0 || word == 0 {
+            return
+        }
+        bit = (word - 1) % 64
+        word = (word - 1) / 64
+    }
+}
+
+fn take_least(mut set: VertexSet) -> Option[u64] noalloc {
+    if set.words[0] == 0 {
+        return None
+    }
+    let mut word = 0u64
+    while word < set.leaves {
+        word = (word << 6) + 1 + int.widen(int.trailing_zeros(set.words[word]))
+    }
+    let bits = set.words[word]
+    let least = ((word - set.leaves) << 6) + int.widen(int.trailing_zeros(bits))
+    let mut left = bits & (bits - 1)
+    set.words[word] = left
+    while left == 0 && word > 0 {
+        word = (word - 1) / 64
+        let above = set.words[word]
+        left = above & (above - 1)
+        set.words[word] = left
+    }
+    Some(least)
 }
 
 pub fn topological_order(g: Graph) -> Result[List[u64], GraphError] {
@@ -125,24 +318,24 @@ pub fn topological_order(g: Graph) -> Result[List[u64], GraphError] {
         return Error(RequiresDirected)
     }
     let n = vertex_count(g)
-    let mut incoming: List[u64] = list.filled(n, 0u64)
-    for edge in g.arcs {
-        incoming[edge.to] += 1
+    let mut incoming = list.filled(n, 0u32)
+    for w in g.to {
+        incoming[w] += 1
     }
-    let mut ready: Heap[u64] = heap.new()
+    let mut ready = vertex_set(n)
     for v in 0 .. n {
         if incoming[v] == 0 {
-            heap.push(mut ready, v)
+            insert(mut ready, v)
         }
     }
     let mut result: List[u64] = list.with_capacity(n)
-    while let Some(v) = heap.pop(mut ready) {
+    while let Some(v) = take_least(mut ready) {
         list.push(mut result, v)
-        for i in g.offsets[v] .. g.offsets[v + 1] {
-            let w = g.arcs[i].to
-            incoming[w] -= 1
-            if incoming[w] == 0 {
-                heap.push(mut ready, w)
+        for w in list.slice(g.to, int.widen(g.offsets[v]), int.widen(g.offsets[v + 1])) {
+            let left = incoming[w] - 1
+            incoming[w] = left
+            if left == 0 {
+                insert(mut ready, int.widen(w))
             }
         }
     }
@@ -152,106 +345,161 @@ pub fn topological_order(g: Graph) -> Result[List[u64], GraphError] {
     Ok(take result)
 }
 
-type Visit {
-    index: u64,
-    low: u64,
-    active: bool,
+type Frame {
+    vertex: u32,
+    next: u32,
+    low: u32,
+    root: bool,
 }
 
 /// Tarjan component IDs run from sinks to sources.
 pub fn strongly_connected(g: Graph) -> Components {
+    // One word per vertex: 0 before the visit, then a low link counting up from 1, and n less the
+    // component once that is closed. Each component closes at least one vertex, so the closed
+    // values stay above every open link.
     let n = vertex_count(g)
-    let mut visits: List[Visit] = list.filled(n, Visit(index: 0, low: 0, active: false))
-    let mut ids: List[u64] = list.filled(n, 0u64)
-    let mut count = 0u64
-    let mut index = 0u64
-    let mut active: List[u64] = list.new()
-    let mut frames: List[(u64, u64)] = list.new()
-    for root in 0 .. n {
-        if visits[root].index != 0 {
+    let mut low = list.filled(n, 0u32)
+    let top: u32 = int.narrow(n)
+    let mut count = 0u32
+    let mut index = 1u32
+    let mut open: List[u32] = list.new()
+    let mut frames: List[Frame] = list.new()
+    for start in 0 .. top {
+        if low[start] != 0 {
             continue
         }
-        list.push(mut frames, (root, g.offsets[root]))
-        while list.len(frames) > 0 {
-            let top = list.len(frames) - 1
-            let (v, next) = frames[top]
-            if visits[v].index == 0 {
-                index += 1
-                visits[v] = Visit(index, low: index, active: true)
-                list.push(mut active, v)
-            }
-            if next < g.offsets[v + 1] {
-                frames[top].1 += 1
-                let w = g.arcs[next].to
-                if visits[w].index == 0 {
-                    list.push(mut frames, (w, g.offsets[w]))
-                } else if visits[w].active {
-                    visits[v].low = order.min(visits[v].low, visits[w].index)
+        let mut v = start
+        let mut next = g.offsets[v]
+        let mut link = index
+        let mut root = true
+        low[v] = link
+        index += 1
+        loop {
+            let end = g.offsets[int.widen(v) + 1]
+            let mut child = v
+            while next < end {
+                let w = g.to[next]
+                next += 1
+                let seen = low[w]
+                if seen == 0 {
+                    child = w
+                    break
                 }
+                if seen < link {
+                    link = seen
+                    root = false
+                }
+            }
+            if child != v {
+                list.push(mut frames, Frame(vertex: v, next, low: link, root))
+                v = child
+                next = g.offsets[v]
+                link = index
+                root = true
+                low[v] = link
+                index += 1
                 continue
             }
-            if visits[v].low == visits[v].index {
-                while let Some(w) = list.pop(mut active) {
-                    visits[w].active = false
-                    ids[w] = count
-                    if w == v {
-                        break
-                    }
-                }
+            if root {
+                let closed = top - count
                 count += 1
+                index -= 1
+                while list.len(open) > 0 && low[open[list.len(open) - 1]] >= link {
+                    low[open[list.len(open) - 1]] = closed
+                    list.truncate(mut open, list.len(open) - 1)
+                    index -= 1
+                }
+                link = closed
+            } else {
+                list.push(mut open, v)
             }
-            let _ = list.pop(mut frames)
-            if top > 0 {
-                let parent = frames[top - 1].0
-                visits[parent].low = order.min(visits[parent].low, visits[v].low)
+            low[v] = link
+            let Some(frame) = list.pop(mut frames) else {
+                break
+            }
+            v = frame.vertex
+            next = frame.next
+            root = frame.root && link >= frame.low
+            if frame.low < link {
+                link = frame.low
             }
         }
     }
-    Components(count, of: take ids)
+    let mut ids: List[u64] = list.with_capacity(n)
+    for closed in low {
+        list.push(mut ids, int.widen(top - closed))
+    }
+    Components(count: int.widen(count), of: take ids)
 }
 
 /// Keep the cheapest crossing arc for each ordered pair of distinct components.
 pub fn condensation(g: Graph) -> Condensation {
     let components = strongly_connected(g)
-    let mut arcs: List[Edge] = list.new()
-    for edge in g.arcs {
-        let from = components.of[edge.from]
-        let to = components.of[edge.to]
-        if from != to {
-            list.push(mut arcs, Edge(from, to, weight: edge.weight))
+    let mut edges: List[Edge] = list.new()
+    for v in 0 .. vertex_count(g) {
+        let from = components.of[v]
+        for i in g.offsets[v] .. g.offsets[v + 1] {
+            let to = components.of[g.to[i]]
+            if from != to {
+                list.push(mut edges, Edge(from, to, weight: g.weight[i]))
+            }
         }
     }
-    let dag = compress(components.count, Directed, take arcs, true)
+    let limits = Limits(max_vertices: MAX, max_arcs: MAX)
+    let Ok(take dag) = construct(components.count, Directed, edges, limits, true) else {
+        fail("condensation exceeds its graph")
+    }
     Condensation(components: take components, dag: take dag)
 }
 
+// Rem's union-find. A parent never exceeds its child, so each root is the least member of its set.
 fn forest(g: Graph) -> (Components, bool) {
     let n = vertex_count(g)
-    let mut sets = union_find.new(n)
+    let mut parent: List[u32] = list.with_capacity(n)
+    let top: u32 = int.narrow(n)
+    for v in 0 .. top {
+        list.push(mut parent, v)
+    }
     let mut cycle = false
-    for edge in g.arcs {
-        if g.direction == Undirected && edge.from > edge.to {
-            continue
-        }
-        let Some(merged) = union_find.union(mut sets, edge.from, edge.to) else {
-            fail("graph contains an invalid vertex")
-        }
-        if !merged {
-            cycle = true
+    for v in 0 .. top {
+        for i in g.offsets[v] .. g.offsets[int.widen(v) + 1] {
+            let w = g.to[i]
+            if g.direction == Undirected && w > v {
+                break
+            }
+            let mut a = v
+            let mut b = w
+            let mut merged = false
+            while parent[a] != parent[b] {
+                if parent[a] < parent[b] {
+                    let other = a
+                    a = b
+                    b = other
+                }
+                let above = parent[a]
+                parent[a] = parent[b]
+                if above == a {
+                    merged = true
+                    break
+                }
+                a = above
+            }
+            if !merged {
+                cycle = true
+            }
         }
     }
-    let mut label: List[u64] = list.filled(n, n)
     let mut ids: List[u64] = list.with_capacity(n)
     let mut count = 0u64
     for v in 0 .. n {
-        let Some(root) = union_find.find(mut sets, v) else {
-            fail("missing vertex in forest")
-        }
-        if label[root] == n {
-            label[root] = count
+        let above: u64 = int.widen(parent[v])
+        if above == v {
+            list.push(mut ids, count)
             count += 1
+        } else {
+            let id = ids[above]
+            list.push(mut ids, id)
         }
-        list.push(mut ids, label[root])
     }
     (Components(count, of: take ids), cycle)
 }
@@ -283,40 +531,47 @@ fn validate(g: Graph, source: u64, target: u64) -> Result[(), GraphError] {
     Ok(())
 }
 
-// The vertex count serves as both the unseen marker and an unreachable stop.
-fn bfs(g: Graph, source: u64, stop: u64) -> List[u64] {
+// The first vertex to reach each one, or n. Stops once the target has one.
+fn search(g: Graph, source: u64, target: u64) -> List[u32] {
     let n = vertex_count(g)
-    let mut prev: List[u64] = list.filled(n, n)
-    prev[source] = source
-    let mut queue: List[u64] = [source]
+    let unseen: u32 = int.narrow(n)
+    let mut previous = list.filled(n, unseen)
+    previous[source] = int.narrow(source)
+    if source == target {
+        return take previous
+    }
+    let mut queue = list.filled(n, 0u32)
+    queue[0] = int.narrow(source)
     let mut head = 0u64
-    while head < list.len(queue) {
+    let mut tail = 1u64
+    while head < tail {
         let v = queue[head]
-        if v == stop {
-            break
-        }
         head += 1
-        for i in g.offsets[v] .. g.offsets[v + 1] {
-            let w = g.arcs[i].to
-            if prev[w] == n {
-                prev[w] = v
-                list.push(mut queue, w)
+        for i in g.offsets[v] .. g.offsets[int.widen(v) + 1] {
+            let w = g.to[i]
+            if previous[w] == unseen {
+                previous[w] = v
+                if int.widen(w) == target {
+                    return take previous
+                }
+                queue[tail] = w
+                tail += 1
             }
         }
     }
-    take prev
+    take previous
 }
 
 pub fn reachable(g: Graph, source: u64, target: u64) -> Result[bool, GraphError] {
     validate(g, source, target)?
-    Ok(bfs(g, source, target)[target] != vertex_count(g))
+    Ok(int.widen(search(g, source, target)[target]) != vertex_count(g))
 }
 
-fn reconstruct(prev: List[u64], target: u64) -> List[u64] {
+fn walk_back(previous: List[u32], target: u64) -> List[u64] {
     let mut vertices: List[u64] = [target]
     let mut v = target
-    while prev[v] != v {
-        v = prev[v]
+    while int.widen(previous[v]) != v {
+        v = int.widen(previous[v])
         list.push(mut vertices, v)
     }
     list.reverse(mut vertices)
@@ -325,42 +580,152 @@ fn reconstruct(prev: List[u64], target: u64) -> List[u64] {
 
 pub fn shortest_path_bfs(g: Graph, source: u64, target: u64) -> Result[Option[Path], GraphError] {
     validate(g, source, target)?
-    let prev = bfs(g, source, target)
-    if prev[target] == vertex_count(g) {
+    let previous = search(g, source, target)
+    if int.widen(previous[target]) == vertex_count(g) {
         return Ok(None)
     }
-    let vertices = reconstruct(prev, target)
+    let vertices = walk_back(previous, target)
     Ok(Some(Path(cost: list.len(vertices) - 1, vertices: take vertices)))
+}
+
+// A four-way heap of distinct keys.
+fn heap_push[K: ordered + plain](mut keys: List[K], key: K) {
+    let mut at = list.len(keys)
+    list.push(mut keys, key)
+    while at > 0 {
+        let above = (at - 1) / 4
+        if !(key < keys[above]) {
+            break
+        }
+        keys[at] = keys[above]
+        at = above
+    }
+    keys[at] = key
+}
+
+fn heap_pop[K: ordered + plain](mut keys: List[K]) -> Option[K] {
+    let Some(key) = list.pop(mut keys) else {
+        return None
+    }
+    let n = list.len(keys)
+    if n == 0 {
+        return Some(key)
+    }
+    let least = keys[0]
+    let mut at = 0u64
+    loop {
+        let child = (at << 2) + 1
+        if child >= n {
+            break
+        }
+        let mut best = child
+        if child + 3 < n {
+            if keys[child + 1] < keys[child] {
+                best = child + 1
+            }
+            let mut other = child + 2
+            if keys[child + 3] < keys[child + 2] {
+                other = child + 3
+            }
+            if keys[other] < keys[best] {
+                best = other
+            }
+        } else {
+            for i in child + 1 .. n {
+                if keys[i] < keys[best] {
+                    best = i
+                }
+            }
+        }
+        if !(keys[best] < key) {
+            break
+        }
+        keys[at] = keys[best]
+        at = best
+    }
+    keys[at] = key
+    Some(least)
+}
+
+type Reached: ordered + key {
+    cost: u64,
+    vertex: u64,
 }
 
 pub fn dijkstra(g: Graph, source: u64, target: u64) -> Result[Option[Path], GraphError] {
     validate(g, source, target)?
     let n = vertex_count(g)
-    let mut prev: List[u64] = list.filled(n, n)
-    let mut dist: List[u64] = list.filled(n, 0u64)
-    prev[source] = source
-    let mut open: Heap[(u64, u64)] = heap.new()
-    heap.push(mut open, (0, source))
+    // A shortest path has at most n - 1 arcs. If its cost and a vertex fit in one word, that
+    // word is the heap key.
+    let bits: u64 = 64 - int.widen(int.leading_zeros(n))
+    if g.heaviest <= (MAX >> bits) / n {
+        return settle(
+            g,
+            source,
+            target,
+            bits,
+            fn(cost, v, bits) -> u64 {
+                (cost << bits) | v
+            },
+            fn(key, bits) -> (u64, u64) {
+                (key >> bits, key & ((1u64 << bits) - 1))
+            },
+        )
+    }
+    settle(
+        g,
+        source,
+        target,
+        bits,
+        fn(cost, v, _) -> Reached {
+            Reached(cost, vertex: v)
+        },
+        fn(key, _) -> (u64, u64) {
+            (key.cost, key.vertex)
+        },
+    )
+}
+
+fn settle[K: ordered + plain](
+    g: Graph,
+    source: u64,
+    target: u64,
+    bits: u64,
+    pack: fn(u64, u64, u64) -> K,
+    unpack: fn(K, u64) -> (u64, u64),
+) -> Result[Option[Path], GraphError] {
+    let n = vertex_count(g)
+    let unseen: u32 = int.narrow(n)
+    let mut previous = list.filled(n, unseen)
+    let mut distance = list.filled(n, MAX)
+    previous[source] = int.narrow(source)
+    distance[source] = 0
+    let mut open: List[K] = [pack(0, source, bits)]
     let mut overflow = false
-    while let Some((cost, v)) = heap.pop(mut open) {
-        if cost != dist[v] {
+    while let Some(key) = heap_pop(mut open) {
+        let (cost, v) = unpack(key, bits)
+        if cost != distance[v] {
             continue
         }
         if v == target {
-            return Ok(Some(Path(cost, vertices: reconstruct(prev, v))))
+            return Ok(Some(Path(cost, vertices: walk_back(previous, v))))
         }
-        for i in g.offsets[v] .. g.offsets[v + 1] {
-            let edge = g.arcs[i]
-            if edge.weight > MAX - cost {
+        let start: u64 = int.widen(g.offsets[v])
+        let end: u64 = int.widen(g.offsets[v + 1])
+        let to = list.slice(g.to, start, end)
+        let weights = list.slice(g.weight, start, end)
+        for i in 0 .. list.len(to) {
+            let w = to[i]
+            let weight = weights[i]
+            if weight > MAX - cost {
                 overflow = true
                 continue
             }
-            let candidate = cost + edge.weight
-            let w = edge.to
-            if prev[w] == n || candidate < dist[w] {
-                prev[w] = v
-                dist[w] = candidate
-                heap.push(mut open, (candidate, w))
+            let candidate = cost + weight
+            if candidate < distance[w] || previous[w] == unseen {
+                previous[w] = int.narrow(v)
+                distance[w] = candidate
+                heap_push(mut open, pack(candidate, int.widen(w), bits))
             }
         }
     }
@@ -382,12 +747,12 @@ fn direct_rows(g: Graph, mut matrix: List[List[bool]]) {
         list.push(mut stack, source)
         while let Some(v) = list.pop(mut stack) {
             for i in g.offsets[v] .. g.offsets[v + 1] {
-                let w = g.arcs[i].to
+                let w: u64 = int.widen(g.to[i])
                 if row[w] {
                     continue
                 }
                 row[w] = true
-                let degree = g.offsets[w + 1] - g.offsets[w]
+                let degree: u64 = int.widen(g.offsets[w + 1] - g.offsets[w])
                 if degree > budget {
                     return
                 }
@@ -416,7 +781,7 @@ fn propagate(
         let mut v = first[c]
         while v != n {
             for i in g.offsets[v] .. g.offsets[v + 1] {
-                let w = g.arcs[i].to
+                let w: u64 = int.widen(g.to[i])
                 let at = dst + w / 64
                 let mask = 1u64 << (w % 64)
                 if bits[at] & mask != 0 {

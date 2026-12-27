@@ -37,7 +37,7 @@ retain their multiplicity. Input order has no effect on results.
 | Operation | Contract |
 |---|---|
 | `vertex_count(g)`, `arc_count(g)` | Number of vertices and stored arcs respectively. |
-| `neighbors(g, v)` | Borrowed outgoing row sorted by destination, then weight. |
+| `neighbors(g, v)` | Borrowed outgoing row sorted by destination, then weight. `Neighbors` holds two columns: arc `i` leads to `row.to[i]` (`u32`) and has weight `row.weight[i]` (`u64`). |
 | `reachable(g, s, t)` | Includes the zero-hop path from a vertex to itself. |
 | `topological_order(g)` | Kahn's algorithm always removes the smallest ready index. Returns the lexicographically least order, `Cycle` or `RequiresDirected`. |
 | `has_cycle(g)` | Counts loops in either direction mode and parallel edges in undirected graphs. |
@@ -67,10 +67,17 @@ merges. Union by size and path compression give amortized O(α(n)) operations.
 
 Choose `max_vertices` and `max_arcs` to fit the caller's memory budget.
 Construction refuses excess sizes with `VertexLimit` or `ArcLimit`.
-Bad endpoints and query indices return `InvalidVertex(id)`.
-The CSR build sorts the arcs and uses linear storage. BFS, union-find and
-iterative Tarjan use linear vertex scratch space. Kahn uses a min-heap of
-ready vertices. Dijkstra can queue one entry per successful relaxation.
+Vertex IDs and arc positions are stored in 32 bits, so a graph holds at most
+4,294,967,295 vertices and as many arcs. `build` refuses more with the same two
+errors, even if the limits allow them. Bad endpoints and query indices return
+`InvalidVertex(id)`.
+
+A graph takes 4 bytes per vertex and 12 bytes per stored arc. The build is a
+radix sort in linear time, with two 16-byte records per arc as scratch space.
+BFS, connected components and iterative Tarjan use linear vertex scratch space.
+Kahn keeps ready vertices in a 64-way bitmap tree. Dijkstra can queue one entry
+per successful relaxation, 8 bytes each if every path cost and vertex ID fit in
+64 bits together and 16 bytes otherwise.
 Closure runs a BFS per vertex and stores n² booleans. The caller's Hirsel
 root limit still applies to all allocations.
 
