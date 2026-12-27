@@ -18,7 +18,7 @@ jobs:
     with:
       seed: bootstrap-58019dfa
       seed-sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
-      floors: '{".": 19}'
+      floors: '{".": 20}'
       required: |-
         hirsel.ai/graph@1/graph_laws/empty_graph
         hirsel.ai/graph@1/graph_laws/kahn_always_takes_the_smallest_ready_index
@@ -35,6 +35,7 @@ jobs:
         hirsel.ai/graph@1/graph_laws/overflow_only_refuses_an_unrepresentable_optimum
         hirsel.ai/graph@1/graph_laws/invalid_vertices_and_resource_limits
         hirsel.ai/graph@1/graph_laws/all_directed_graphs_on_three_vertices
+        hirsel.ai/graph@1/graph_laws/closure_matches_full_edge_relaxation
         hirsel.ai/graph@1/graph_laws/kronecker_routes_match_edge_relaxation
         hirsel.ai/graph@1/union_find_laws/invalid_ids_never_join_or_alias
         hirsel.ai/graph@1/union_find_laws/balanced_merges_and_growth
