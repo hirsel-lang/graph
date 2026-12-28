@@ -1,0 +1,265 @@
+fn two_way_path(
+    g: graph.TwoWay,
+    source: u64,
+    target: u64,
+    mut s: graph.BidirScratch,
+) -> Result[Option[graph.Path], graph.GraphError] {
+    let found = graph.bidirectional(g, source, target, mut s)?
+    let vertices = clone(graph.bidir_path(s))
+    let Some(cost) = found else {
+        assert(vertices == [])
+        return Ok(None)
+    }
+    Ok(Some(graph.Path(cost, vertices: take vertices)))
+}
+
+fn guided_path(
+    g: graph.Graph,
+    source: u64,
+    target: u64,
+    estimates: List[u64],
+    mut s: graph.AStarScratch,
+) -> Result[Option[graph.Path], graph.GraphError] {
+    // Vertices past the end of the table have an estimate of zero.
+    let mut end = list.len(estimates)
+    while end > 0 && estimates[end - 1] == 0 {
+        end -= 1
+    }
+    let found = graph.astar(g, source, target, Table(list.slice(estimates, 0, end)), mut s)?
+    let vertices = clone(graph.astar_path(s))
+    let Some(cost) = found else {
+        assert(vertices == [])
+        return Ok(None)
+    }
+    Ok(Some(graph.Path(cost, vertices: take vertices)))
+}
+
+// Takes the open vertex with the least sum, then the greatest cost, then the lowest ID by a full
+// scan. Sums of 2^64 - 1 or more come last, by ID. A vertex opens whenever its cost falls.
+fn guided(
+    n: u64,
+    arcs: List[graph.Edge],
+    source: u64,
+    target: u64,
+    estimates: List[u64],
+) -> Option[graph.Path] {
+    let mut cost = list.filled(n, MAX)
+    let mut previous = list.filled(n, n)
+    let mut open = list.filled(n, false)
+    cost[source] = 0
+    previous[source] = source
+    open[source] = true
+    loop {
+        let mut v = n
+        let mut least = (true, 0u64, 0u64)
+        for u in 0 .. n {
+            if !open[u] {
+                continue
+            }
+            let key = if estimates[u] >= MAX - cost[u] {
+                (true, 0u64, 0u64)
+            } else {
+                (false, cost[u] + estimates[u], MAX - cost[u])
+            }
+            if v == n || key < least {
+                v = u
+                least = key
+            }
+        }
+        if v == n {
+            return None
+        }
+        open[v] = false
+        if v == target {
+            let mut vertices: List[u64] = [v]
+            let mut at = v
+            while at != source {
+                at = previous[at]
+                list.push(mut vertices, at)
+            }
+            list.reverse(mut vertices)
+            return Some(graph.Path(cost: cost[v], vertices: take vertices))
+        }
+        for arc in arcs {
+            if arc.from != v || arc.weight > MAX - cost[v] {
+                continue
+            }
+            if cost[v] + arc.weight < cost[arc.to] || previous[arc.to] == n {
+                cost[arc.to] = cost[v] + arc.weight
+                previous[arc.to] = v
+                open[arc.to] = true
+            }
+        }
+    }
+}
+
+// The cost of a path along the cheapest arcs between its vertices.
+fn walked(arcs: List[graph.Edge], vertices: List[u64]) -> u64 {
+    let mut cost = 0u64
+    for i in 1 .. list.len(vertices) {
+        let mut least: Option[u64] = None
+        for arc in arcs {
+            if arc.from == vertices[i - 1]
+                && arc.to == vertices[i]
+                && arc.weight <= option.unwrap_or(least, MAX) {
+                least = Some(arc.weight)
+            }
+        }
+        let Some(weight) = least else {
+            fail("the path uses an arc that does not exist")
+        }
+        cost += weight
+    }
+    cost
+}
+
+@test
+fn guided_searches_match_a_textbook_astar_and_dijkstra() -> Result[(), String] {
+    let mut seed = 91u64
+    let mut scratch = graph.astar_scratch(8)
+    let mut inconsistent = 0u64
+    for round in 0u64 .. 12000 {
+        let small = small_graph(mut seed)
+        let n = small.n
+        let g = fixture(n, small.direction, small.edges)
+        let hops = relaxed(n, small.direction == Undirected, small.edges, 0, true)
+        let paths = settled(n, small.arcs, 0)
+        let target = roll(mut seed, n)
+        let mut turned: List[graph.Edge] = list.new()
+        for arc in small.arcs {
+            list.push(mut turned, w(arc.to, arc.from, arc.weight))
+        }
+        let rest = settled(n, turned, target)
+        for kind in 0u64 .. 5 {
+            let mut estimates: List[u64] = list.new()
+            for v in 0 .. n {
+                let exact = match rest[v] {
+                    Some(path) => path.cost,
+                    None => MAX,
+                }
+                let estimate = match kind {
+                    0 => 0u64,
+                    1 => exact,
+                    2 => exact / 2,
+                    // Admissible, but it can fall by more than the weight of an arc.
+                    3 => exact / 4 * roll(mut seed, 5),
+                    // Too high.
+                    _ => int.saturating_add(exact, roll(mut seed, 9)),
+                }
+                list.push(mut estimates, estimate)
+            }
+            if kind == 3 {
+                for arc in small.arcs {
+                    if estimates[arc.from] > int.saturating_add(estimates[arc.to], arc.weight) {
+                        inconsistent += 1
+                        break
+                    }
+                }
+            }
+            let found = guided_path(g, 0, target, estimates, mut scratch)
+            if paths[target] == None {
+                let expected: Result[
+                    Option[graph.Path],
+                    graph.GraphError,
+                ] = if hops[target] == MAX {
+                    Ok(None)
+                } else {
+                    Error(graph.DistanceOverflow)
+                }
+                if found != expected {
+                    return Error("round \(round), estimate \(kind): no path fits")
+                }
+                continue
+            }
+            if found != Ok(guided(n, small.arcs, 0, target, estimates)) {
+                return Error("round \(round), estimate \(kind): not the textbook path")
+            }
+            if kind == 0 && found != Ok(clone(paths[target])) {
+                return Error("round \(round): without an estimate the path is that of Dijkstra")
+            }
+            let (Ok(Some(path)), Some(best)) = (found, clone(paths[target])) else {
+                return Error("round \(round), estimate \(kind): path lost")
+            }
+            if walked(small.arcs, path.vertices) != path.cost
+                || path.cost < best.cost
+                || (kind < 4 && path.cost != best.cost) {
+                return Error("round \(round), estimate \(kind): wrong cost")
+            }
+        }
+    }
+    // The corpus has to reach the vertices that open again.
+    assert(inconsistent > 1000)
+    Ok(())
+}
+
+// A grid whose cells join the four around them. Zero closes a cell, and any other number is the
+// cost of a step into it.
+fn grid_edges(width: u64, cells: List[u64]) -> List[graph.Edge] {
+    let mut edges: List[graph.Edge] = list.new()
+    for v in 0 .. list.len(cells) {
+        for u in beside(width, list.len(cells), v) {
+            if cells[v] != 0 && cells[u] != 0 {
+                list.push(mut edges, w(v, u, cells[u]))
+            }
+        }
+    }
+    take edges
+}
+
+fn beside(width: u64, size: u64, v: u64) -> List[u64] {
+    let mut cells: List[u64] = list.new()
+    if v >= width {
+        list.push(mut cells, v - width)
+    }
+    if v % width != 0 {
+        list.push(mut cells, v - 1)
+    }
+    if v % width != width - 1 {
+        list.push(mut cells, v + 1)
+    }
+    if v + width < size {
+        list.push(mut cells, v + width)
+    }
+    take cells
+}
+
+@test
+fn grid_routes_match_a_textbook_dijkstra() -> Result[(), String] {
+    let width = 20u64
+    let n = width * width
+    let mut seed = 5u64
+    let mut one = graph.astar_scratch(n)
+    let mut two = graph.bidir_scratch(n)
+    for costs in 1u64 .. 5 {
+        let mut cells: List[u64] = list.new()
+        for v in 0 .. n {
+            let closed = v != 0 && roll(mut seed, 4) == 0
+            list.push(
+                mut cells,
+                if closed {
+                    0
+                } else {
+                    1 + roll(mut seed, costs)
+                },
+            )
+        }
+        let edges = grid_edges(width, cells)
+        let paths = settled(n, edges, 0)
+        let g = graph.two_way(fixture(n, Directed, edges))
+        for target in 0 .. n {
+            assert(two_way_path(g, 0, target, mut two) == Ok(clone(paths[target])))
+            let found = graph.astar(graph.one_way(g), 0, target, Manhattan(width), mut one)
+            let expected = match paths[target] {
+                Some(path) => Some(path.cost),
+                None => None,
+            }
+            assert(found == Ok(expected))
+            if let Some(cost) = expected {
+                let path = graph.astar_path(one)
+                assert(path[0] == 0 && path[list.len(path) - 1] == target)
+                assert(walked(edges, path) == cost)
+            }
+        }
+    }
+    Ok(())
+}

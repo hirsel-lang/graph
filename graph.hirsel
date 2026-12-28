@@ -34,6 +34,8 @@ pub type GraphError: key =
     | Cycle
     | RequiresDirected
     | DistanceOverflow
+    | ScratchTooSmall
+    | InvalidCost(u64)
 
 pub type Components: key {
     count: u64,
@@ -319,15 +321,19 @@ pub fn build(
     construct(n, direction, edges, limits, false)
 }
 
-pub fn vertex_count(g: Graph) -> u64 {
+pub fn vertex_count(g: Graph) -> u64 noalloc {
     list.len(g.offsets) - 1
 }
 
-pub fn arc_count(g: Graph) -> u64 {
+pub fn arc_count(g: Graph) -> u64 noalloc {
     list.len(g.to)
 }
 
-pub fn neighbors(g: Graph, v: u64) -> Result[Neighbors, GraphError] in g {
+pub fn is_directed(g: Graph) -> bool noalloc {
+    g.direction == Directed
+}
+
+pub fn neighbors(g: Graph, v: u64) -> Result[Neighbors, GraphError] in g noalloc {
     if v >= vertex_count(g) {
         return Error(InvalidVertex(v))
     }
@@ -613,7 +619,7 @@ pub fn has_cycle(g: Graph) -> bool {
     false
 }
 
-fn validate(g: Graph, source: u64, target: u64) -> Result[(), GraphError] {
+fn validate(g: Graph, source: u64, target: u64) -> Result[(), GraphError] noalloc {
     if source >= vertex_count(g) {
         return Error(InvalidVertex(source))
     }
@@ -794,7 +800,7 @@ pub fn shortest_path_bfs(g: Graph, source: u64, target: u64) -> Result[Option[Pa
 //
 // A slot is a chain of blocks of 16 words. The first word of a block is the end of the block
 // before it, and the others are vertices. A slot is known by its end, and an end of 0 is empty.
-type Later {
+pkg type Later {
     bucket: u64,
     // A bit for each slot that is not empty.
     filled: Inline[u64, 20],
@@ -807,7 +813,18 @@ type Later {
     spare: u32,
 }
 
-fn wait(mut later: Later, v: u32, bucket: u64) {
+pkg fn later() -> Later {
+    Later(
+        bucket: 0,
+        filled: [0; 20],
+        ends: [0; 128],
+        far: list.new(),
+        blocks: list.with_capacity(256),
+        spare: LAST,
+    )
+}
+
+pkg fn wait(mut later: Later, v: u32, bucket: u64) {
     if bucket ^ later.bucket >= 128 {
         wait_far(mut later, v, bucket)
         return
@@ -851,7 +868,7 @@ fn add_block(mut later: Later, end: u32, slot: u64) -> u32 {
 }
 
 // Replace near with the least bucket. It may include vertices that have moved to an earlier one.
-fn advance(mut later: Later, mut near: List[u32], distance: List[u64], shift: u64) -> bool {
+pkg fn advance(mut later: Later, mut near: List[u32], distance: List[u64], shift: u64) -> bool {
     list.clear(mut near)
     while list.len(near) == 0 {
         // The slots before the current bucket's own are empty.
@@ -905,7 +922,7 @@ fn advance(mut later: Later, mut near: List[u32], distance: List[u64], shift: u6
 // as a usual weight divided by the usual number of arcs at the end of an arc, so that few arcs
 // stay within one. Light arcs may join most vertices, so a usual weight is at most 8 times the
 // least. None if one of the weights is zero.
-fn bucket_shift(g: Graph) -> Option[u64] {
+pkg fn bucket_shift(g: Graph) -> Option[u64] {
     let arcs = list.len(g.to)
     let step = arcs / 16 + 1
     let mut weights = 0u64
@@ -986,14 +1003,7 @@ fn search(
     let mut distance = list.filled(n, MAX)
     previous[source] = int.narrow(source)
     distance[source] = 0
-    let mut later = Later(
-        bucket: 0,
-        filled: [0; 20],
-        ends: [0; 128],
-        far: list.new(),
-        blocks: list.with_capacity(256),
-        spare: LAST,
-    )
+    let mut later = later()
     let mut near: List[u32] = list.with_capacity(n)
     list.push(mut near, int.narrow(source))
     let mut open = if ordered {

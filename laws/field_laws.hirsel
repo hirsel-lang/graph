@@ -1,0 +1,307 @@
+type Expected {
+    distance: List[Option[u64]],
+    next: List[Option[u64]],
+}
+
+// Relaxes a matrix of costs, where zero is no arc, until nothing improves. The next vertex is the
+// first in order of ID that accounts for the distance.
+fn expected_field(n: u64, costs: List[u64], target: u64) -> Expected {
+    let mut distance: List[Option[u64]] = list.filled(n, None)
+    distance[target] = Some(0)
+    let mut changed = true
+    while changed {
+        changed = false
+        for v in 0 .. n {
+            for u in 0 .. n {
+                let Some(rest) = distance[u] else {
+                    continue
+                }
+                let cost = costs[v * n + u]
+                if cost != 0 && cost + rest < option.unwrap_or(distance[v], MAX) {
+                    distance[v] = Some(cost + rest)
+                    changed = true
+                }
+            }
+        }
+    }
+    let mut next: List[Option[u64]] = list.filled(n, None)
+    for v in 0 .. n {
+        for u in 0 .. n {
+            let (Some(rest), cost) = (distance[u], costs[v * n + u]) else {
+                continue
+            }
+            if v != target && cost != 0 && next[v] == None && distance[v] == Some(cost + rest) {
+                next[v] = Some(u)
+            }
+        }
+    }
+    Expected(distance: take distance, next: take next)
+}
+
+fn matches(f: graph.field.Field, expected: Expected) -> bool {
+    for v in 0 .. list.len(expected.distance) {
+        if graph.field.distance(f, v) != expected.distance[v]
+            || graph.field.next(f, v) != expected.next[v] {
+            return false
+        }
+    }
+    true
+}
+
+fn same(n: u64, a: graph.field.Field, b: graph.field.Field) -> bool {
+    for v in 0 .. n {
+        if graph.field.distance(a, v) != graph.field.distance(b, v)
+            || graph.field.next(a, v) != graph.field.next(b, v) {
+            return false
+        }
+    }
+    true
+}
+
+fn matrix_edges(n: u64, both: bool, costs: List[u64]) -> List[graph.Edge] {
+    let mut edges: List[graph.Edge] = list.new()
+    for v in 0 .. n {
+        for u in 0 .. n {
+            if costs[v * n + u] != 0 && (!both || v < u) {
+                list.push(mut edges, w(v, u, costs[v * n + u]))
+            }
+        }
+    }
+    take edges
+}
+
+const MOST: u64 = 0xFFFF_FFFF
+
+@test
+fn repaired_fields_match_full_relaxation() -> Result[(), String] {
+    let mut seed = 2718u64
+    for round in 0u64 .. 4000 {
+        let n = 2 + roll(mut seed, 11)
+        let both = roll(mut seed, 2) == 0
+        let direction = if both {
+            graph.Undirected
+        } else {
+            graph.Directed
+        }
+        let kind = roll(mut seed, 3)
+        let sparse = 1 + roll(mut seed, 4)
+        let mut costs = list.filled(n * n, 0u64)
+        let mut target = roll(mut seed, n)
+        let Ok(take mut f) = graph.field.build(fixture(n, direction, []), target) else {
+            return Error("empty field refused")
+        }
+        for step in 0u64 .. 8 {
+            let mut edits: List[graph.field.Edit] = list.new()
+            let count = if step == 0 {
+                n * n / sparse
+            } else {
+                1
+                    + roll(
+                        mut seed,
+                        if step % 3 == 0 {
+                            2 * n
+                        } else {
+                            2
+                        },
+                    )
+            }
+            for _ in 0 .. count {
+                let from = roll(mut seed, n)
+                let to = roll(mut seed, n)
+                let cost = if roll(mut seed, 5) < 2 && step != 0 {
+                    0
+                } else {
+                    match kind {
+                        0 => 1 + roll(mut seed, 3),
+                        1 => 1 + roll(mut seed, 1000),
+                        _ => MOST - roll(mut seed, 2),
+                    }
+                }
+                list.push(
+                    mut edits,
+                    graph.field.Edit(
+                        from,
+                        to,
+                        cost: if cost == 0 {
+                            None
+                        } else {
+                            Some(cost)
+                        },
+                    ),
+                )
+                if from != to {
+                    costs[from * n + to] = cost
+                    if both {
+                        costs[to * n + from] = cost
+                    }
+                }
+            }
+            assert(graph.field.repair(mut f, edits) == Ok(()))
+            if !matches(f, expected_field(n, costs, target)) {
+                return Error("round \(round), step \(step): repair")
+            }
+            if roll(mut seed, 4) == 0 {
+                target = roll(mut seed, n)
+                assert(graph.field.retarget(mut f, target) == Ok(()))
+                if !matches(f, expected_field(n, costs, target)) {
+                    return Error("round \(round), step \(step): retarget")
+                }
+            }
+        }
+        let Ok(
+            built,
+        ) = graph.field.build(fixture(n, direction, matrix_edges(n, both, costs)), target) else {
+            return Error("field refused")
+        }
+        if !same(n, f, built) {
+            return Error("round \(round): a new build differs")
+        }
+    }
+    Ok(())
+}
+
+// Record a new cost for the steps into a cell.
+fn set_cell(
+    width: u64,
+    mut cells: List[u64],
+    v: u64,
+    cost: u64,
+    mut edits: List[graph.field.Edit],
+) {
+    cells[v] = cost
+    for u in beside(width, list.len(cells), v) {
+        let open = cells[u] != 0 && cost != 0
+        list.push(
+            mut edits,
+            graph.field.Edit(
+                from: u,
+                to: v,
+                cost: if open {
+                    Some(cost)
+                } else {
+                    None
+                },
+            ),
+        )
+        list.push(
+            mut edits,
+            graph.field.Edit(
+                from: v,
+                to: u,
+                cost: if open {
+                    Some(cells[u])
+                } else {
+                    None
+                },
+            ),
+        )
+    }
+}
+
+// Craters, walls and scattered cells that open, close and change their cost, with now and then
+// another target. The build it is compared with matches full relaxation in the law above.
+@test
+fn repaired_grids_match_a_new_build() -> Result[(), String] {
+    let width = 64u64
+    let n = width * width
+    let mut seed = 31u64
+    for costs in [1u64, 4u64] {
+        let mut cells: List[u64] = list.new()
+        for _ in 0 .. n {
+            list.push(mut cells, 1 + roll(mut seed, costs))
+        }
+        let mut target = roll(mut seed, n)
+        let Ok(
+            take mut f,
+        ) = graph.field.build(fixture(n, Directed, grid_edges(width, cells)), target) else {
+            return Error("grid refused")
+        }
+        for step in 0u64 .. 120 {
+            let mut edits: List[graph.field.Edit] = list.new()
+            let x = roll(mut seed, width)
+            let y = roll(mut seed, width)
+            let cost = roll(mut seed, costs + 1)
+            match step % 4 {
+                0 => {
+                    let v = roll(mut seed, n)
+                    set_cell(width, mut cells, v, cost, mut edits)
+                }
+                1 => {
+                    let radius = 1 + roll(mut seed, 8)
+                    for v in 0 .. n {
+                        let across = order.max(v % width, x) - order.min(v % width, x)
+                        let down = order.max(v / width, y) - order.min(v / width, y)
+                        if across * across + down * down <= radius * radius {
+                            set_cell(width, mut cells, v, cost, mut edits)
+                        }
+                    }
+                }
+                2 => {
+                    for i in 0 .. width {
+                        if i != y {
+                            set_cell(width, mut cells, i * width + x, cost, mut edits)
+                        }
+                    }
+                }
+                _ => {
+                    for _ in 0u64 .. 60 {
+                        let v = roll(mut seed, n)
+                        let cost = roll(mut seed, costs + 1)
+                        set_cell(width, mut cells, v, cost, mut edits)
+                    }
+                }
+            }
+            assert(graph.field.repair(mut f, edits) == Ok(()))
+            if roll(mut seed, 10) == 0 {
+                target = roll(mut seed, n)
+                assert(graph.field.retarget(mut f, target) == Ok(()))
+            }
+            let Ok(
+                built,
+            ) = graph.field.build(fixture(n, Directed, grid_edges(width, cells)), target) else {
+                return Error("edited grid refused")
+            }
+            if !same(n, f, built) {
+                return Error("costs to \(costs), step \(step)")
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn refused_edits_leave_the_field_and_work_counts_what_was_lost() -> Result[(), String] {
+    // 0 - 1 - 2 - 3 - 4 - 5 - 6 - 7, and a longer way from 7 to 5.
+    let mut edges: List[graph.Edge] = [w(7, 5, 9)]
+    for v in 1u64 .. 8 {
+        list.push(mut edges, e(v - 1, v))
+    }
+    let Ok(take mut f) = graph.field.build(fixture(8, Undirected, edges), 0) else {
+        return Error("line refused")
+    }
+    // Every vertex settles once and reads its row, and the 8 edges have 16 arcs.
+    assert(graph.field.work(f) == graph.field.Work(settled: 8, scanned: 16, rebuilt: 8))
+    let good = graph.field.Edit(from: 6, to: 7, cost: None)
+    for (
+        bad,
+        error,
+    ) in [
+        (graph.field.Edit(from: 8, to: 0, cost: Some(1)), graph.InvalidVertex(8)),
+        (graph.field.Edit(from: 0, to: 9, cost: None), graph.InvalidVertex(9)),
+        (graph.field.Edit(from: 0, to: 1, cost: Some(0)), graph.InvalidCost(0)),
+        (graph.field.Edit(from: 0, to: 1, cost: Some(MOST + 1)), graph.InvalidCost(MOST + 1)),
+    ] {
+        assert(graph.field.repair(mut f, [good, bad]) == Error(error))
+        assert(graph.field.distance(f, 7) == Some(7) && graph.field.next(f, 7) == Some(6))
+    }
+    // Only vertex 7 loses its path.
+    assert(graph.field.repair(mut f, [good]) == Ok(()))
+    assert(graph.field.work(f).rebuilt == 9)
+    assert(graph.field.distance(f, 7) == Some(14) && graph.field.next(f, 7) == Some(5))
+    assert(graph.field.next(f, 0) == None && graph.field.distance(f, 8) == None)
+    assert(graph.field.retarget(mut f, 8) == Error(graph.InvalidVertex(8)))
+    let Error(InvalidCost(0)) = graph.field.build(fixture(2, Directed, [w(0, 1, 0)]), 0) else {
+        return Error("a weight of zero has no order to repair in")
+    }
+    Ok(())
+}

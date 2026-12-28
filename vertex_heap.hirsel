@@ -1,0 +1,99 @@
+//! An indexed four-way heap of vertices. Its storage is fixed when it is made.
+
+pkg type Slot[K: ordered + key + plain] {
+    key: K,
+    vertex: u32,
+}
+
+pkg type Heap[K: ordered + key + plain] {
+    size: u64,
+    slots: List[Slot[K]],
+    // The slot of each vertex, or ABSENT.
+    place: List[u32],
+}
+
+const ABSENT: u32 = 0xFFFF_FFFF
+
+pkg fn new[K: ordered + key + plain](n: u64, zero: K) -> Heap[K] {
+    Heap(size: 0, slots: list.filled(n, Slot(key: zero, vertex: 0)), place: list.filled(n, ABSENT))
+}
+
+pkg fn clear[K: ordered + key + plain](mut h: Heap[K]) noalloc {
+    for i in 0 .. h.size {
+        h.place[h.slots[i].vertex] = ABSENT
+    }
+    h.size = 0
+}
+
+fn before[K: ordered + key + plain](a: Slot[K], b: Slot[K]) -> bool noalloc {
+    a.key < b.key || (a.key == b.key && a.vertex < b.vertex)
+}
+
+pkg fn least[K: ordered + key + plain](h: Heap[K]) -> Option[Slot[K]] noalloc {
+    if h.size == 0 {
+        return None
+    }
+    Some(h.slots[0])
+}
+
+/// Add a vertex, or give one that waits a key no greater than its own.
+pkg fn lower[K: ordered + key + plain](mut h: Heap[K], vertex: u32, key: K) noalloc {
+    let slot = Slot(key, vertex)
+    let mut at: u64 = int.widen(h.place[vertex])
+    if h.place[vertex] == ABSENT {
+        at = h.size
+        h.size += 1
+    }
+    while at > 0 {
+        let above = (at - 1) / 4
+        let parent = h.slots[above]
+        if !before(slot, parent) {
+            break
+        }
+        h.slots[at] = parent
+        h.place[parent.vertex] = int.truncate(at)
+        at = above
+    }
+    h.slots[at] = slot
+    h.place[vertex] = int.truncate(at)
+}
+
+/// Remove the vertex with the least key, and the lowest of those with equal keys.
+pkg fn pop[K: ordered + key + plain](mut h: Heap[K]) -> Option[Slot[K]] noalloc {
+    if h.size == 0 {
+        return None
+    }
+    let first = h.slots[0]
+    h.place[first.vertex] = ABSENT
+    h.size -= 1
+    let size = h.size
+    if size == 0 {
+        return Some(first)
+    }
+    let last = h.slots[size]
+    let mut at = 0u64
+    loop {
+        let start = 4 * at + 1
+        if start >= size {
+            break
+        }
+        let mut child = start
+        let mut least = h.slots[start]
+        for i in start + 1 .. order.min(start + 4, size) {
+            let other = h.slots[i]
+            if before(other, least) {
+                child = i
+                least = other
+            }
+        }
+        if !before(least, last) {
+            break
+        }
+        h.slots[at] = least
+        h.place[least.vertex] = int.truncate(at)
+        at = child
+    }
+    h.slots[at] = last
+    h.place[last.vertex] = int.truncate(at)
+    Some(first)
+}

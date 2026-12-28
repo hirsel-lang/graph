@@ -32,5 +32,18 @@ pub fn main() -> Result[(), Exit] {
         || graph.union_find.connected(mut sets, 0, island) != Some(false) {
         return Error(Exit(status: 6))
     }
+    let mut scratch = graph.astar_scratch(4)
+    let cost = graph.astar(g, 0, 2, Manhattan(4), mut scratch)
+    if cost != Ok(Some(5)) || graph.astar_path(scratch) != [0, 1, 2] {
+        return Error(Exit(status: 7))
+    }
+    let Ok(take mut field) = graph.field.build(g, 2) else {
+        return Error(Exit(status: 8))
+    }
+    if graph.field.repair(mut field, [graph.field.Edit(from: 0, to: 2, cost: Some(4))]) != Ok(())
+        || graph.field.distance(field, 0) != Some(4)
+        || graph.field.next(field, 0) != Some(2) {
+        return Error(Exit(status: 9))
+    }
     Ok(())
 }

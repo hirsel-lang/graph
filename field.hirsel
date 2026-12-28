@@ -1,0 +1,443 @@
+//! The distance of every vertex to one target and the next vertex on the way there, kept up to
+//! date as arcs change.
+
+pub type Edit: key {
+    from: u64,
+    to: u64,
+    // None removes the arc.
+    cost: Option[u64],
+}
+
+/// Work done so far.
+pub type Work: key {
+    // Vertices taken from the queue.
+    settled: u64,
+    // Arcs read.
+    scanned: u64,
+    // Vertices whose distance was discarded and found again. A full rebuild discards all.
+    rebuilt: u64,
+}
+
+type Link {
+    to: u32,
+    cost: u32,
+}
+
+type Row {
+    start: u64,
+    size: u32,
+    room: u32,
+}
+
+// Rows of arcs in no order. One that outgrows its room moves to the end.
+type Rows {
+    rows: List[Row],
+    links: List[Link],
+}
+
+pub opaque type Field {
+    target: u32,
+    out: Rows,
+    // The same arcs by where they lead. None if every arc goes both ways.
+    into: Option[Rows],
+    distance: List[u64],
+    // The lowest neighbor on a cheapest path, or NONE.
+    hop: List[u32],
+    // The vertices to settle, by distance. Those of the current bucket are near.
+    later: graph.Later,
+    near: List[u32],
+    // The width of the buckets of a rebuild. A repair has one distance in each.
+    shift: u64,
+    work: Work,
+}
+
+const MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+const NONE: u32 = 0xFFFF_FFFF
+
+// Costs of 32 bits and as many vertices keep every distance within 64 bits.
+const MOST: u64 = 0xFFFF_FFFF
+
+fn row(r: Rows, v: u32) -> View[List[Link]] in r noalloc {
+    let row = r.rows[v]
+    list.slice(r.links, row.start, row.start + int.widen(row.size))
+}
+
+// Set the cost of an arc, or remove it if that is zero. Returns the old cost, or zero.
+fn put(mut r: Rows, from: u32, to: u32, cost: u32, mut scanned: u64) -> u32 {
+    let row = r.rows[from]
+    let end = row.start + int.widen(row.size)
+    for i in row.start .. end {
+        scanned += 1
+        let link = r.links[i]
+        if link.to != to {
+            continue
+        }
+        if cost == 0 {
+            r.links[i] = r.links[end - 1]
+            r.rows[from].size = row.size - 1
+        } else {
+            r.links[i].cost = cost
+        }
+        return link.cost
+    }
+    if cost == 0 {
+        return 0
+    }
+    if row.size == row.room {
+        let start = list.len(r.links)
+        let room = 2 * row.size + 2
+        list.fill(mut r.links, int.widen(room), Link(to: 0, cost: 0))
+        list.copy_within(mut r.links, row.start, start, int.widen(row.size))
+        r.rows[from] = Row(start, size: row.size, room)
+    }
+    let row = r.rows[from]
+    r.links[row.start + int.widen(row.size)] = Link(to, cost)
+    r.rows[from].size = row.size + 1
+    0
+}
+
+fn out_rows(g: graph.Graph) -> Result[Rows, graph.GraphError] {
+    let n = graph.vertex_count(g)
+    let mut rows: List[Row] = list.with_capacity(n)
+    let mut links: List[Link] = list.with_capacity(graph.arc_count(g))
+    for v in 0 .. n {
+        let start = list.len(links)
+        let arcs = graph.neighbors(g, v)?
+        let mut last = NONE
+        for i in 0 .. list.len(arcs.to) {
+            let to = arcs.to[i]
+            let cost = arcs.weight[i]
+            if cost == 0 || cost > MOST {
+                return Error(InvalidCost(cost))
+            }
+            // The cheapest of parallel arcs comes first. A loop is on no cheapest path.
+            if to != last && int.widen(to) != v {
+                list.push(mut links, Link(to, cost: int.truncate(cost)))
+            }
+            last = to
+        }
+        let size: u32 = int.narrow(list.len(links) - start)
+        list.push(mut rows, Row(start, size, room: size))
+    }
+    Ok(Rows(rows: take rows, links: take links))
+}
+
+fn turned(out: Rows) -> Rows {
+    let n = list.len(out.rows)
+    let mut rows = list.filled(n, Row(start: 0, size: 0, room: 0))
+    for link in out.links {
+        rows[link.to].room += 1
+    }
+    let mut start = 0u64
+    for v in 0 .. n {
+        rows[v].start = start
+        start += int.widen(rows[v].room)
+    }
+    let mut links = list.filled(start, Link(to: 0, cost: 0))
+    let top: u32 = int.narrow(n)
+    for v in 0 .. top {
+        for link in row(out, v) {
+            let at = rows[link.to]
+            links[at.start + int.widen(at.size)] = Link(to: v, cost: link.cost)
+            rows[link.to].size = at.size + 1
+        }
+    }
+    Rows(rows: take rows, links: take links)
+}
+
+/// The field of a graph whose weights are from 1 to 2^32 - 1. The cheapest of parallel arcs
+/// counts. In an undirected graph each edit sets both arcs of an edge.
+pub fn build(g: graph.Graph, target: u64) -> Result[Field, graph.GraphError] {
+    let n = graph.vertex_count(g)
+    if target >= n {
+        return Error(InvalidVertex(target))
+    }
+    let out = out_rows(g)?
+    let into = if graph.is_directed(g) {
+        Some(turned(out))
+    } else {
+        None
+    }
+    let mut f = Field(
+        target: int.truncate(target),
+        out: take out,
+        into: take into,
+        distance: list.filled(n, MAX),
+        hop: list.filled(n, NONE),
+        later: graph.later(),
+        near: list.new(),
+        shift: option.unwrap_or(graph.bucket_shift(g), 0),
+        work: Work(settled: 0, scanned: 0, rebuilt: 0),
+    )
+    rebuild(mut f)
+    Ok(take f)
+}
+
+/// Move the target and find all distances again.
+pub fn retarget(mut f: Field, target: u64) -> Result[(), graph.GraphError] {
+    if target >= list.len(f.hop) {
+        return Error(InvalidVertex(target))
+    }
+    if int.widen(f.target) != target {
+        f.target = int.truncate(target)
+        rebuild(mut f)
+    }
+    Ok(())
+}
+
+pub fn target(f: Field) -> u64 noalloc {
+    int.widen(f.target)
+}
+
+pub fn work(f: Field) -> Work noalloc {
+    f.work
+}
+
+/// The least cost to the target. None for a vertex that cannot reach it or does not exist.
+pub fn distance(f: Field, v: u64) -> Option[u64] noalloc {
+    if v >= list.len(f.distance) || f.distance[v] == MAX {
+        return None
+    }
+    Some(f.distance[v])
+}
+
+/// The lowest neighbor on a cheapest path to the target. None at the target, and for a vertex that
+/// cannot reach it or does not exist.
+pub fn next(f: Field, v: u64) -> Option[u64] noalloc {
+    if v >= list.len(f.hop) || f.hop[v] == NONE {
+        return None
+    }
+    Some(int.widen(f.hop[v]))
+}
+
+fn rebuild(mut f: Field) {
+    let n = list.len(f.hop)
+    list.fill_slice(mut f.distance, 0, n, MAX)
+    list.fill_slice(mut f.hop, 0, n, NONE)
+    f.work.rebuilt += n
+    f.distance[f.target] = 0
+    list.push(mut f.near, f.target)
+    settle_all(mut f, f.shift)
+}
+
+fn settle_all(mut f: Field, shift: u64) {
+    match f.into {
+        Some(
+            into,
+        ) => settle(into, mut f.distance, mut f.hop, mut f.later, mut f.near, shift, mut f.work),
+        None => settle(
+            f.out,
+            mut f.distance,
+            mut f.hop,
+            mut f.later,
+            mut f.near,
+            shift,
+            mut f.work,
+        ),
+    }
+    f.later.bucket = 0
+}
+
+// Every neighbor on a cheapest path settles before the vertex, because costs are positive, so the
+// lowest of them stays. If a bucket holds many distances, a vertex settles again when its own
+// falls, and so do those it improves.
+fn settle(
+    into: Rows,
+    mut distance: List[u64],
+    mut hop: List[u32],
+    mut later: graph.Later,
+    mut near: List[u32],
+    shift: u64,
+    mut work: Work,
+) {
+    loop {
+        let bucket = later.bucket
+        let mut head = 0u64
+        while head < list.len(near) {
+            let v = near[head]
+            head += 1
+            let cost = distance[v]
+            // It has settled in an earlier bucket since.
+            if cost >> shift != bucket {
+                continue
+            }
+            let links = row(into, v)
+            work.settled += 1
+            work.scanned += list.len(links)
+            for link in links {
+                let candidate = cost + int.widen(link.cost)
+                let old = distance[link.to]
+                if candidate < old {
+                    distance[link.to] = candidate
+                    hop[link.to] = v
+                    let next = candidate >> shift
+                    if next == bucket {
+                        list.push(mut near, link.to)
+                    } else if next != old >> shift || old == MAX {
+                        graph.wait(mut later, link.to, next)
+                    }
+                } else if candidate == old && v < hop[link.to] {
+                    hop[link.to] = v
+                }
+            }
+        }
+        if !graph.advance(mut later, mut near, distance, shift) {
+            return
+        }
+    }
+}
+
+type Way {
+    cost: u64,
+    hop: u32,
+}
+
+// The best way on from a vertex by the distances of its neighbors.
+fn look(out: Rows, distance: List[u64], v: u32, mut work: Work) -> Way noalloc {
+    let links = row(out, v)
+    work.scanned += list.len(links)
+    let mut best = Way(cost: MAX, hop: NONE)
+    for link in links {
+        let rest = distance[link.to]
+        if rest == MAX {
+            continue
+        }
+        let cost = rest + int.widen(link.cost)
+        if cost < best.cost || (cost == best.cost && link.to < best.hop) {
+            best = Way(cost, hop: link.to)
+        }
+    }
+    best
+}
+
+/// Apply the edits in order and correct the field. The result is that of a new build.
+///
+/// An edit sets the cost of the arc between two vertices or removes it. Removing an absent arc and
+/// any edit of a loop have no effect. Errors change nothing.
+///
+/// Only vertices that lose their last cheapest path, or gain a cheaper one, are found again. Past
+/// a quarter of all vertices, the whole field is.
+pub fn repair(mut f: Field, edits: List[Edit]) -> Result[(), graph.GraphError] {
+    let n = list.len(f.hop)
+    for edit in edits {
+        if edit.from >= n {
+            return Error(InvalidVertex(edit.from))
+        }
+        if edit.to >= n {
+            return Error(InvalidVertex(edit.to))
+        }
+        if let Some(cost) = edit.cost {
+            if cost == 0 || cost > MOST {
+                return Error(InvalidCost(cost))
+            }
+        }
+    }
+    // Vertices to look at again once the distances that are too low are gone.
+    let mut again: List[u32] = list.new()
+    for edit in edits {
+        if edit.from == edit.to {
+            continue
+        }
+        let from: u32 = int.truncate(edit.from)
+        let to: u32 = int.truncate(edit.to)
+        let cost: u32 = int.truncate(option.unwrap_or(edit.cost, 0))
+        change(mut f, from, to, cost, mut again)
+        if option.is_none(f.into) {
+            change(mut f, to, from, cost, mut again)
+        }
+    }
+    if !withdraw(mut f, mut again) {
+        f.later = graph.later()
+        list.clear(mut f.near)
+        rebuild(mut f)
+        return Ok(())
+    }
+    for v in again {
+        if v == f.target {
+            continue
+        }
+        let way = look(f.out, f.distance, v, mut f.work)
+        if way.cost < f.distance[v] {
+            f.distance[v] = way.cost
+            graph.wait(mut f.later, v, way.cost)
+        }
+        if way.cost == f.distance[v] {
+            f.hop[v] = way.hop
+        }
+    }
+    settle_all(mut f, 0)
+    Ok(())
+}
+
+fn change(mut f: Field, from: u32, to: u32, cost: u32, mut again: List[u32]) {
+    let old = put(mut f.out, from, to, cost, mut f.work.scanned)
+    if let Some(mut into) = f.into {
+        let _ = put(mut into, to, from, cost, mut f.work.scanned)
+    }
+    if old == cost {
+        return
+    }
+    if cost != 0 && (old == 0 || cost < old) {
+        list.push(mut again, from)
+    } else if f.hop[from] == to {
+        graph.wait(mut f.later, from, f.distance[from])
+    }
+}
+
+// Discard the distance of each vertex that no neighbor supports any more. In order of the old
+// distances, the neighbors that could support a vertex are decided before it. False once that is
+// too many.
+fn withdraw(mut f: Field, mut again: List[u32]) -> bool {
+    let mut left = list.len(f.hop) / 4
+    while graph.advance(mut f.later, mut f.near, f.distance, 0) {
+        let old = f.later.bucket
+        for i in 0 .. list.len(f.near) {
+            let v = f.near[i]
+            if f.distance[v] != old {
+                continue
+            }
+            f.work.settled += 1
+            let way = look(f.out, f.distance, v, mut f.work)
+            if way.cost == old {
+                f.hop[v] = way.hop
+                continue
+            }
+            list.push(mut again, v)
+            if way.cost < old {
+                continue
+            }
+            if left == 0 {
+                return false
+            }
+            left -= 1
+            f.work.rebuilt += 1
+            f.distance[v] = MAX
+            f.hop[v] = NONE
+            match f.into {
+                Some(into) => question(into, v, f.distance, f.hop, mut f.later, mut f.work),
+                None => question(f.out, v, f.distance, f.hop, mut f.later, mut f.work),
+            }
+        }
+    }
+    f.later.bucket = 0
+    true
+}
+
+// Queue the vertices that went on through v.
+fn question(
+    into: Rows,
+    v: u32,
+    distance: List[u64],
+    hop: List[u32],
+    mut later: graph.Later,
+    mut work: Work,
+) {
+    let links = row(into, v)
+    work.scanned += list.len(links)
+    for link in links {
+        if hop[link.to] == v {
+            graph.wait(mut later, link.to, distance[link.to])
+        }
+    }
+}

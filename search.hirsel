@@ -1,0 +1,554 @@
+// Point-to-point searches that allocate nothing. The caller keeps their scratch space.
+
+type Label {
+    cost: u64,
+    previous: u32,
+    // The label belongs to the search of this round. Others are stale.
+    round: u32,
+}
+
+fn next_round(mut labels: List[Label], mut round: u32) noalloc {
+    if round == LAST {
+        list.fill_slice(mut labels, 0, list.len(labels), Label(cost: 0, previous: 0, round: 0))
+        round = 0
+    }
+    round += 1
+}
+
+/// Scratch space of `astar`. It keeps the path of the last search.
+pub opaque type AStarScratch {
+    round: u32,
+    labels: List[Label],
+    // By estimated total, then greatest cost.
+    open: vertex_heap.Heap[(u64, u64)],
+    path: List[u64],
+    length: u64,
+}
+
+/// Scratch space for graphs of up to n vertices.
+pub fn astar_scratch(n: u64) -> AStarScratch {
+    AStarScratch(
+        round: 0,
+        labels: list.filled(n, Label(cost: 0, previous: 0, round: 0)),
+        open: vertex_heap.new(n, (0u64, 0u64)),
+        path: list.filled(n, 0),
+        length: 0,
+    )
+}
+
+/// The path of the last search with both endpoints. Empty if it found none.
+pub fn astar_path(s: AStarScratch) -> View[List[u64]] in s noalloc {
+    list.slice(s.path, 0, s.length)
+}
+
+/// What a search assumes about the distance from a vertex to the target.
+///
+/// `Table` has an estimate for each vertex. Those past its end are zero. `Manhattan` counts the
+/// steps between two cells of a grid of the given width, numbered row by row. It never exceeds the
+/// distance if arcs join cells that share an edge and cost at least 1.
+pub scoped type Estimate = Table(View[List[u64]]) | Manhattan(u64)
+
+fn estimate(by: Estimate, v: u64, target: u64) -> u64 noalloc {
+    match by {
+        Table(rest) => if v < list.len(rest) {
+            rest[v]
+        } else {
+            0
+        },
+        Manhattan(width) => manhattan(width, v, target),
+    }
+}
+
+fn manhattan(width: u64, a: u64, b: u64) -> u64 noalloc {
+    if width == 0 {
+        return 0
+    }
+    let rows = order.max(a / width, b / width) - order.min(a / width, b / width)
+    rows + order.max(a % width, b % width) - order.min(a % width, b % width)
+}
+
+fn estimated(cost: u64, rest: u64) -> (u64, u64) noalloc {
+    if rest >= MAX - cost {
+        return (MAX, MAX)
+    }
+    (cost + rest, MAX - cost)
+}
+
+/// The cost of a cheapest path, whose vertices `astar_path` then returns.
+///
+/// The estimate of a vertex must not exceed its distance to the target. It need not be consistent.
+/// With an estimate that is too high, the path is real but may not be a cheapest one.
+///
+/// Settles the vertex with the least sum of cost and estimate, then the greatest cost, then the
+/// lowest ID, and keeps the first predecessor of equal cost. Sums of 2^64 - 1 or more settle last,
+/// by ID.
+pub fn astar(
+    g: Graph,
+    source: u64,
+    target: u64,
+    by: Estimate,
+    mut s: AStarScratch,
+) -> Result[Option[u64], GraphError] noalloc {
+    s.length = 0
+    validate(g, source, target)?
+    if list.len(s.labels) < vertex_count(g) {
+        return Error(ScratchTooSmall)
+    }
+    next_round(mut s.labels, mut s.round)
+    vertex_heap.clear(mut s.open)
+    let round = s.round
+    let root: u32 = int.truncate(source)
+    s.labels[source] = Label(cost: 0, previous: root, round)
+    vertex_heap.lower(mut s.open, root, estimated(0, estimate(by, source, target)))
+    let mut overflow = false
+    while let Some(slot) = vertex_heap.pop(mut s.open) {
+        let v: u64 = int.widen(slot.vertex)
+        let cost = s.labels[v].cost
+        if v == target {
+            trace(mut s, source, target)
+            return Ok(Some(cost))
+        }
+        for i in g.offsets[v] .. g.offsets[v + 1] {
+            let weight = g.weight[i]
+            if weight > MAX - cost {
+                overflow = true
+                continue
+            }
+            let candidate = cost + weight
+            let w = g.to[i]
+            let old = s.labels[w]
+            if old.round == round && old.cost <= candidate {
+                continue
+            }
+            s.labels[w] = Label(cost: candidate, previous: slot.vertex, round)
+            vertex_heap.lower(
+                mut s.open,
+                w,
+                estimated(candidate, estimate(by, int.widen(w), target)),
+            )
+        }
+    }
+    if overflow && floods(g, source, target, mut s.labels, mut s.round, mut s.path) {
+        return Error(DistanceOverflow)
+    }
+    Ok(None)
+}
+
+fn trace(mut s: AStarScratch, source: u64, target: u64) noalloc {
+    let mut count = 1u64
+    let mut v = target
+    while v != source {
+        v = int.widen(s.labels[v].previous)
+        count += 1
+    }
+    s.length = count
+    v = target
+    while count > 0 {
+        count -= 1
+        s.path[count] = v
+        v = int.widen(s.labels[v].previous)
+    }
+}
+
+// Reachability in the space of a search that is over.
+fn floods(
+    g: Graph,
+    source: u64,
+    target: u64,
+    mut labels: List[Label],
+    mut round: u32,
+    mut stack: List[u64],
+) -> bool noalloc {
+    next_round(mut labels, mut round)
+    let seen = Label(cost: 0, previous: 0, round)
+    labels[source] = seen
+    stack[0] = source
+    let mut size = 1u64
+    while size > 0 {
+        size -= 1
+        let v = stack[size]
+        for i in g.offsets[v] .. g.offsets[v + 1] {
+            let w: u64 = int.widen(g.to[i])
+            if labels[w].round != round {
+                labels[w] = seen
+                stack[size] = w
+                size += 1
+            }
+        }
+    }
+    labels[target].round == round
+}
+
+/// A graph and its reverse, for searches from both ends. An undirected graph is its own reverse.
+pub opaque type TwoWay {
+    graph: Graph,
+    reverse: Option[Graph],
+}
+
+pub fn two_way(take g: Graph) -> TwoWay {
+    let reverse = if g.direction == Undirected {
+        None
+    } else {
+        Some(reversed(g))
+    }
+    TwoWay(graph: take g, reverse: take reverse)
+}
+
+/// The graph that `two_way` took.
+pub fn one_way(g: TwoWay) -> View[Graph] in g noalloc {
+    g.graph
+}
+
+/// The same vertices with every arc turned around.
+pub fn reversed(g: Graph) -> Graph {
+    let n = vertex_count(g)
+    let size = arc_count(g)
+    let mut offsets = list.filled(n + 1, 0u32)
+    for w in g.to {
+        offsets[int.widen(w) + 1] += 1
+    }
+    for v in 0 .. n {
+        offsets[v + 1] += offsets[v]
+    }
+    let mut next = clone(offsets)
+    let mut to = list.filled(size, 0u32)
+    let mut weight = list.filled(size, 0u64)
+    let top: u32 = int.narrow(n)
+    for v in 0 .. top {
+        for i in g.offsets[v] .. g.offsets[int.widen(v) + 1] {
+            let w = g.to[i]
+            let at = next[w]
+            next[w] = at + 1
+            to[at] = v
+            weight[at] = g.weight[i]
+        }
+    }
+    Graph(direction: g.direction, offsets: take offsets, to: take to, weight: take weight)
+}
+
+// A vertex that `rank` has yet to number.
+const CLOSED: u32 = 0xFFFF_FFFE
+
+type End {
+    labels: List[Label],
+    open: vertex_heap.Heap[u64],
+}
+
+fn end(n: u64) -> End {
+    End(
+        labels: list.filled(n, Label(cost: 0, previous: 0, round: 0)),
+        open: vertex_heap.new(n, 0u64),
+    )
+}
+
+/// Scratch space of `bidirectional`. It keeps the path of the last search.
+pub opaque type BidirScratch {
+    round: u32,
+    ahead: End,
+    behind: End,
+    // The best total so far and the vertices where it was found.
+    found: bool,
+    best: u64,
+    stack: List[u32],
+    size: u64,
+    overflow: bool,
+    // The path is at the end.
+    path: List[u64],
+    start: u64,
+}
+
+/// Scratch space for graphs of up to n vertices.
+pub fn bidir_scratch(n: u64) -> BidirScratch {
+    BidirScratch(
+        round: 0,
+        ahead: end(n),
+        behind: end(n),
+        found: false,
+        best: 0,
+        stack: list.filled(n, 0),
+        size: 0,
+        overflow: false,
+        path: list.filled(n, 0),
+        start: n,
+    )
+}
+
+/// The path of the last search with both endpoints. Empty if it found none.
+pub fn bidir_path(s: BidirScratch) -> View[List[u64]] in s noalloc {
+    list.slice(s.path, s.start, list.len(s.path))
+}
+
+/// The cost of a cheapest path, whose vertices `bidir_path` then returns. Both are those of
+/// `dijkstra`, ties included.
+///
+/// Searches from both ends until no path of the same cost can be missing. Each vertex on a
+/// cheapest path is then settled on at least one side.
+pub fn bidirectional(
+    g: TwoWay,
+    source: u64,
+    target: u64,
+    mut s: BidirScratch,
+) -> Result[Option[u64], GraphError] noalloc {
+    s.start = list.len(s.path)
+    validate(g.graph, source, target)?
+    if list.len(s.path) < vertex_count(g.graph) {
+        return Error(ScratchTooSmall)
+    }
+    if source == target {
+        s.start -= 1
+        s.path[s.start] = source
+        return Ok(Some(0))
+    }
+    // Both sides count rounds together.
+    let mut round = s.round
+    next_round(mut s.ahead.labels, mut round)
+    next_round(mut s.behind.labels, mut s.round)
+    begin(mut s.ahead, int.truncate(source), round)
+    begin(mut s.behind, int.truncate(target), round)
+    s.found = false
+    s.best = MAX
+    s.size = 0
+    s.overflow = false
+    match g.reverse {
+        Some(reverse) => join(g.graph, reverse, source, target, mut s),
+        None => join(g.graph, g.graph, source, target, mut s),
+    }
+}
+
+fn begin(mut end: End, root: u32, round: u32) noalloc {
+    end.labels[root] = Label(cost: 0, previous: LAST, round)
+    vertex_heap.clear(mut end.open)
+    vertex_heap.lower(mut end.open, root, 0)
+}
+
+fn join(
+    g: Graph,
+    reverse: Graph,
+    source: u64,
+    target: u64,
+    mut s: BidirScratch,
+) -> Result[Option[u64], GraphError] noalloc {
+    while let (
+        Some(near),
+        Some(far),
+    ) = (vertex_heap.least(s.ahead.open), vertex_heap.least(s.behind.open)) {
+        if s.found && (far.key > s.best || near.key > s.best - far.key) {
+            break
+        }
+        if s.ahead.open.size <= s.behind.open.size {
+            settle(
+                g,
+                mut s.ahead,
+                s.behind.labels,
+                s.round,
+                mut s.found,
+                mut s.best,
+                mut s.stack,
+                mut s.size,
+                mut s.overflow,
+            )
+        } else {
+            settle(
+                reverse,
+                mut s.behind,
+                s.ahead.labels,
+                s.round,
+                mut s.found,
+                mut s.best,
+                mut s.stack,
+                mut s.size,
+                mut s.overflow,
+            )
+        }
+    }
+    if !s.found {
+        if s.overflow && floods(g, source, target, mut s.ahead.labels, mut s.round, mut s.path) {
+            return Error(DistanceOverflow)
+        }
+        return Ok(None)
+    }
+    carry(g, mut s)
+    let mut v: u32 = int.truncate(target)
+    while int.widen(v) != source {
+        s.start -= 1
+        s.path[s.start] = int.widen(v)
+        v = predecessor(g, reverse, mut s, int.truncate(source), v)
+    }
+    s.start -= 1
+    s.path[s.start] = source
+    Ok(Some(s.best))
+}
+
+fn settle(
+    g: Graph,
+    mut own: End,
+    other: List[Label],
+    round: u32,
+    mut found: bool,
+    mut best: u64,
+    mut stack: List[u32],
+    mut size: u64,
+    mut overflow: bool,
+) noalloc {
+    let Some(slot) = vertex_heap.pop(mut own.open) else {
+        return
+    }
+    let v: u64 = int.widen(slot.vertex)
+    let cost = slot.key
+    for i in g.offsets[v] .. g.offsets[v + 1] {
+        let weight = g.weight[i]
+        if weight > MAX - cost {
+            overflow = true
+            continue
+        }
+        let candidate = cost + weight
+        let w = g.to[i]
+        let old = own.labels[w]
+        if candidate > best || (old.round == round && old.cost <= candidate) {
+            continue
+        }
+        own.labels[w] = Label(cost: candidate, previous: LAST, round)
+        vertex_heap.lower(mut own.open, w, candidate)
+        let met = other[w]
+        if met.round != round {
+            continue
+        }
+        if met.cost > MAX - candidate {
+            overflow = true
+            continue
+        }
+        let total = candidate + met.cost
+        if !found || total < best {
+            found = true
+            best = total
+            size = 0
+        }
+        if total == best {
+            stack[size] = w
+            size += 1
+        }
+    }
+}
+
+// Give the vertices of all cheapest paths past the meeting points their cost from the source.
+fn carry(g: Graph, mut s: BidirScratch) noalloc {
+    while s.size > 0 {
+        s.size -= 1
+        let v: u64 = int.widen(s.stack[s.size])
+        let rest = s.behind.labels[v].cost
+        for i in g.offsets[v] .. g.offsets[v + 1] {
+            let w = g.to[i]
+            let label = s.behind.labels[w]
+            if label.round != s.round || label.cost > rest || rest - label.cost != g.weight[i] {
+                continue
+            }
+            let cost = s.best - label.cost
+            let old = s.ahead.labels[w]
+            if old.round == s.round && old.cost == cost {
+                continue
+            }
+            s.ahead.labels[w] = Label(cost, previous: LAST, round: s.round)
+            s.stack[s.size] = w
+            s.size += 1
+        }
+    }
+}
+
+fn leads(label: Label, round: u32, weight: u64, cost: u64) -> bool noalloc {
+    label.round == round && label.cost <= cost && cost - label.cost == weight
+}
+
+// The vertex that Dijkstra settles first of those before v on a cheapest path. Of those with the
+// least cost, that is the lowest unless arcs of weight zero join vertices of that cost.
+fn predecessor(g: Graph, reverse: Graph, mut s: BidirScratch, source: u32, v: u32) -> u32 noalloc {
+    let cost = s.ahead.labels[v].cost
+    let start = reverse.offsets[v]
+    let end = reverse.offsets[int.widen(v) + 1]
+    let mut from = LAST
+    let mut least = MAX
+    let mut single = true
+    for i in start .. end {
+        let u = reverse.to[i]
+        let label = s.ahead.labels[u]
+        if !leads(label, s.round, reverse.weight[i], cost) || (from != LAST && label.cost > least) {
+            continue
+        }
+        single = from == LAST || label.cost < least || (single && u == from)
+        from = u
+        least = label.cost
+    }
+    if single {
+        return from
+    }
+    if s.ahead.labels[from].previous == LAST {
+        rank(g, reverse, mut s, source, v, least)
+    }
+    for i in start .. end {
+        let u = reverse.to[i]
+        let label = s.ahead.labels[u]
+        if leads(label, s.round, reverse.weight[i], cost)
+            && label.cost == least
+            && label.previous < s.ahead.labels[from].previous {
+            from = u
+        }
+    }
+    from
+}
+
+// Number the vertices of one cost before v, and those that lead to them at a weight of zero, in
+// the order in which Dijkstra settles them. It takes the lowest open ID, and a vertex opens at the
+// start only if an arc of positive weight leads to it. The numbers take the place of predecessors.
+fn rank(g: Graph, reverse: Graph, mut s: BidirScratch, source: u32, v: u32, level: u64) noalloc {
+    vertex_heap.clear(mut s.ahead.open)
+    let cost = s.ahead.labels[v].cost
+    let mut size = 0u64
+    for i in reverse.offsets[v] .. reverse.offsets[int.widen(v) + 1] {
+        let u = reverse.to[i]
+        let label = s.ahead.labels[u]
+        if leads(label, s.round, reverse.weight[i], cost)
+            && label.cost == level
+            && label.previous == LAST {
+            s.ahead.labels[u].previous = CLOSED
+            s.stack[size] = u
+            size += 1
+        }
+    }
+    while size > 0 {
+        size -= 1
+        let w = s.stack[size]
+        let mut open = w == source
+        for i in reverse.offsets[w] .. reverse.offsets[int.widen(w) + 1] {
+            let u = reverse.to[i]
+            let label = s.ahead.labels[u]
+            if !leads(label, s.round, reverse.weight[i], level) {
+                continue
+            }
+            if label.cost != level {
+                open = true
+            } else if label.previous == LAST {
+                s.ahead.labels[u].previous = CLOSED
+                s.stack[size] = u
+                size += 1
+            }
+        }
+        if open {
+            vertex_heap.lower(mut s.ahead.open, w, 0)
+        }
+    }
+    let mut count = 0u32
+    while let Some(slot) = vertex_heap.pop(mut s.ahead.open) {
+        let u = slot.vertex
+        s.ahead.labels[u].previous = count
+        count += 1
+        for i in g.offsets[u] .. g.offsets[int.widen(u) + 1] {
+            let w = g.to[i]
+            let label = s.ahead.labels[w]
+            if g.weight[i] == 0
+                && label.round == s.round
+                && label.cost == level
+                && label.previous == CLOSED {
+                vertex_heap.lower(mut s.ahead.open, w, 0)
+            }
+        }
+    }
+}

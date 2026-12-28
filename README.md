@@ -1,7 +1,7 @@
 # Hirsel graph
 
 `hirsel.ai/graph@1` provides deterministic algorithms on directed and undirected
-multigraphs. Version 1.1.0 requires Hirsel 0.5.0 or later and toolchain `std@1`.
+multigraphs. Version 1.2.0 requires Hirsel 0.5.0 or later and toolchain `std@1`.
 All exports are pure. The package and its tests require no grants.
 
 ## Example
@@ -37,6 +37,7 @@ retain their multiplicity. Input order has no effect on results.
 | Operation | Contract |
 |---|---|
 | `vertex_count(g)`, `arc_count(g)` | Number of vertices and stored arcs respectively. |
+| `is_directed(g)` | The direction mode given to `build`. |
 | `neighbors(g, v)` | Borrowed outgoing row sorted by destination, then weight. `Neighbors` holds two columns: arc `i` leads to `row.to[i]` (`u32`) and has weight `row.weight[i]` (`u64`). |
 | `reachable(g, s, t)` | Includes the zero-hop path from a vertex to itself. |
 | `topological_order(g)` | Kahn's algorithm always removes the smallest ready index. Returns the lexicographically least order, `Cycle` or `RequiresDirected`. |
@@ -52,6 +53,82 @@ Both shortest-path functions return `Ok(Some(Path))` with `cost` and
 `vertices` including both endpoints, or `Ok(None)` for unreachable targets.
 Dijkstra accepts the full `u64` range and reports `DistanceOverflow` only
 when every route to a reachable target exceeds that range.
+
+## Searches with reusable scratch space
+
+Both searches below run without allocation, in scratch space for graphs of up
+to n vertices. They return the cost, or `Ok(None)` for unreachable targets, and
+keep the path in the scratch space. A graph with more vertices than that gets
+`ScratchTooSmall`.
+
+```hirsel
+let mut s = graph.astar_scratch(width * height)
+let cost = graph.astar(g, from, to, Manhattan(width), mut s)?
+let path = graph.astar_path(s)
+```
+
+| Operation | Contract |
+|---|---|
+| `astar(g, s, t, estimate, mut scratch)` | A cheapest path if no estimate exceeds the distance from its vertex to the target. Estimates need not be consistent: a vertex whose cost falls settles again. If one is too high, the path and its cost are real, but another path may be cheaper. |
+| `Table(estimates)` | A borrowed view with an estimate for each vertex, zero for those past the end. With an empty table the search is Dijkstra's. |
+| `Manhattan(width)` | An estimate for grids numbered row by row, whose arcs join cells that share an edge and cost at least 1. |
+| `bidirectional(pair, s, t, mut scratch)` | The cost and the path of `dijkstra`, ties included, by a search from both ends. |
+| `two_way(g)`, `one_way(pair)` | Pairs a graph with its reverse for `bidirectional`, and lends the graph back. An undirected graph is its own reverse. |
+| `reversed(g)` | The same vertices with every arc turned around. |
+
+A* settles the vertex with the least sum of cost and estimate, then the greatest
+cost, then the lowest ID. It keeps the first predecessor of equal cost, so with
+estimates of zero its path is that of `dijkstra`. Sums of 2^64 - 1 or more settle
+last, by ID. Weights are unsigned, so there are no negative ones.
+
+## Distance fields
+
+`graph.field` keeps the distance of every vertex to one target, and the next
+vertex on the way there, while arcs change.
+
+| Operation | Contract |
+|---|---|
+| `build(g, target)` | Copies the arcs and finds all distances. Weights must be from 1 to 2^32 - 1, or it returns `InvalidCost`. The cheapest of parallel arcs counts. |
+| `repair(mut f, edits)` | Applies `Edit(from, to, cost)` in order and corrects the field. `Some(cost)` sets the cost of an arc and `None` removes the arc. In an undirected graph, an edit sets both arcs of an edge. An invalid edit changes nothing. |
+| `retarget(mut f, target)` | Moves the target and finds all distances again. |
+| `distance(f, v)` | The least cost from `v` to the target, or `None` if there is no path. |
+| `next(f, v)` | The lowest neighbor on a cheapest path, or `None` at the target and without a path. |
+| `target(f)` | The current target. |
+| `work(f)` | Vertices `settled`, arcs `scanned` and distances `rebuilt` since the build began. |
+
+After any sequence of edits, distances and next vertices equal those of a new
+build. A repair discards the vertices that have lost their last cheapest path,
+in order of distance, then settles them again from their neighbors, along with
+those that gained a cheaper path. If it would discard more than a quarter of
+all vertices, it rebuilds the field.
+
+These are times on one core of an i9-13900 for grids with an eighth of the cells
+closed and costs from 1 to 4. A scatter changes single arcs anywhere, and a
+crater closes or opens the cells around one point. A rebuild settles all
+vertices and does not include the edits.
+
+| Vertices | Rebuild | Edits | Repair, scatter | Repair, crater |
+|--:|--:|--:|--:|--:|
+| 4,096 | 126 µs | 1 | 0.5 µs | 0.9 µs |
+| 4,096 | 126 µs | 16 | 7.1 µs | 3.2 µs |
+| 4,096 | 126 µs | 256 | 196 µs | 19 µs |
+| 4,096 | 126 µs | 4,096 | 385 µs | 222 µs |
+| 16,384 | 540 µs | 1 | 0.7 µs | 1.4 µs |
+| 16,384 | 540 µs | 16 | 12 µs | 4.6 µs |
+| 16,384 | 540 µs | 256 | 308 µs | 33 µs |
+| 16,384 | 540 µs | 4,096 | 1.1 ms | 189 µs |
+| 65,536 | 2.8 ms | 1 | 1.9 µs | 3.0 µs |
+| 65,536 | 2.8 ms | 16 | 22 µs | 4.8 µs |
+| 65,536 | 2.8 ms | 256 | 948 µs | 57 µs |
+| 65,536 | 2.8 ms | 4,096 | 4.2 ms | 344 µs |
+| 262,144 | 11.8 ms | 1 | 1.9 µs | 5.0 µs |
+| 262,144 | 11.8 ms | 16 | 26 µs | 7.9 µs |
+| 262,144 | 11.8 ms | 256 | 1.1 ms | 25 µs |
+| 262,144 | 11.8 ms | 4,096 | 22.6 ms | 284 µs |
+
+A repair costs more than a rebuild when the edits touch a large share of the
+graph: above, for 4,096 scattered edits at every size, and for 256 scattered or
+4,096 crater edits on 4,096 vertices. To replace most arcs, build a new field.
 
 ## Incremental connectivity
 
@@ -87,6 +164,12 @@ scanned twice the arcs of the graph, it starts again with one cost per bucket
 and a 64-way bitmap tree that puts vertices of equal cost in order. Topological
 order keeps its ready vertices in the same kind of tree.
 
+A* and bidirectional search keep their queues in indexed heaps, so scratch space
+stays linear in the vertices. A pair for a directed graph holds the graph twice.
+A field takes 16 bytes per arc of a directed graph and 8 per arc of an undirected
+one, plus linear space per vertex. A row that outgrows its room moves to the end
+of the arcs, and its old room is not used again.
+
 Closure runs a BFS per vertex and stores n² booleans. The caller's Hirsel
 root limit still applies to all allocations.
 
@@ -102,4 +185,9 @@ hirsel pack . --output graph.hpkg
 The [laws](laws/graph_laws.hirsel) include a 50,000-vertex chain and ring,
 all 512 directed graphs on three vertices, and 30,000 small weighted graphs
 compared with a textbook search, up to costs past the integer limit.
+Bidirectional search must return the path of `dijkstra` on all of them. A* is
+[compared](laws/search_laws.hirsel) with a textbook search that scans for the
+next vertex, under estimates that are zero, exact, halved, inconsistent and too
+high. Distance fields are [compared](laws/field_laws.hirsel) after every batch
+of edits with full relaxation over a matrix, and on grids with a new build.
 [CI](.github/workflows/laws.yml) runs the laws.

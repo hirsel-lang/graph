@@ -292,6 +292,14 @@ fn invalid_vertices_and_resource_limits() -> Result[(), String] {
     let Error(InvalidVertex(2)) = graph.neighbors(g, 2) else {
         return Error("invalid adjacency row")
     }
+    let mut one = graph.astar_scratch(1)
+    let mut two = graph.bidir_scratch(1)
+    if guided_path(g, 1, 0, [0, 0], mut one) != Error(ScratchTooSmall)
+        || guided_path(g, 2, 0, [0, 0], mut one) != Error(InvalidVertex(2))
+        || two_way_path(graph.two_way(clone(g)), 1, 0, mut two) != Error(ScratchTooSmall)
+        || two_way_path(graph.two_way(clone(g)), 0, 2, mut two) != Error(InvalidVertex(2)) {
+        return Error("scratch space")
+    }
     if graph.reachable(g, MAX, 1) != Error(InvalidVertex(MAX))
         || graph.shortest_path_bfs(g, 1, 2) != Error(InvalidVertex(2))
         || graph.dijkstra(g, 2, 2) != Error(InvalidVertex(2))
@@ -529,54 +537,72 @@ fn roll(mut seed: u64, sides: u64) -> u64 {
     seed / 32 % sides
 }
 
+type Small {
+    n: u64,
+    direction: graph.Direction,
+    edges: List[graph.Edge],
+    // Those edges and, if they go both ways, the ones back.
+    arcs: List[graph.Edge],
+}
+
+fn small_graph(mut seed: u64) -> Small {
+    let n = 2 + roll(mut seed, 7)
+    let both = roll(mut seed, 2) == 0
+    let kinds = roll(mut seed, 8)
+    let mut edges: List[graph.Edge] = list.new()
+    let mut arcs: List[graph.Edge] = list.new()
+    for _ in 0 .. 1 + roll(mut seed, 3 * n) {
+        let from = roll(mut seed, n)
+        let to = roll(mut seed, n)
+        let kind = if kinds == 6 {
+            roll(mut seed, 6)
+        } else {
+            kinds
+        }
+        let weight = match kind {
+            0 => roll(mut seed, 3),
+            1 => 1 + roll(mut seed, 4),
+            2 => 1 + roll(mut seed, 1000),
+            3 => 1u64 << roll(mut seed, 64),
+            4 => (1u64 << 63) - roll(mut seed, 2),
+            5 => MAX - roll(mut seed, 3),
+            _ => MAX * order.min(roll(mut seed, 4), 1),
+        }
+        list.push(mut edges, w(from, to, weight))
+        list.push(mut arcs, w(from, to, weight))
+        if both {
+            list.push(mut arcs, w(to, from, weight))
+        }
+    }
+    let direction = if both {
+        graph.Undirected
+    } else {
+        graph.Directed
+    }
+    Small(n, direction, edges: take edges, arcs: take arcs)
+}
+
 @test
 fn small_graphs_match_a_textbook_dijkstra() -> Result[(), String] {
     let mut seed = 27u64
+    let mut scratch = graph.bidir_scratch(9)
     for round in 0u64 .. 34000 {
-        let n = 2 + roll(mut seed, 7)
-        let both = roll(mut seed, 2) == 0
-        let kinds = roll(mut seed, 8)
-        let mut edges: List[graph.Edge] = list.new()
-        let mut arcs: List[graph.Edge] = list.new()
-        for _ in 0 .. 1 + roll(mut seed, 3 * n) {
-            let from = roll(mut seed, n)
-            let to = roll(mut seed, n)
-            let kind = if kinds == 6 {
-                roll(mut seed, 6)
-            } else {
-                kinds
-            }
-            let weight = match kind {
-                0 => roll(mut seed, 3),
-                1 => 1 + roll(mut seed, 4),
-                2 => 1 + roll(mut seed, 1000),
-                3 => 1u64 << roll(mut seed, 64),
-                4 => (1u64 << 63) - roll(mut seed, 2),
-                5 => MAX - roll(mut seed, 3),
-                _ => MAX * order.min(roll(mut seed, 4), 1),
-            }
-            list.push(mut edges, w(from, to, weight))
-            list.push(mut arcs, w(from, to, weight))
-            if both {
-                list.push(mut arcs, w(to, from, weight))
-            }
-        }
-        let direction = if both {
-            graph.Undirected
-        } else {
-            graph.Directed
-        }
-        let g = fixture(n, direction, edges)
-        let hops = relaxed(n, both, edges, 0, true)
-        let paths = settled(n, arcs, 0)
+        let small = small_graph(mut seed)
+        let n = small.n
+        let g = graph.two_way(fixture(n, small.direction, small.edges))
+        let hops = relaxed(n, small.direction == Undirected, small.edges, 0, true)
+        let paths = settled(n, small.arcs, 0)
         for target in 0 .. n {
             let expected = if paths[target] == None && hops[target] != MAX {
                 Error(graph.DistanceOverflow)
             } else {
                 Ok(clone(paths[target]))
             }
-            if graph.dijkstra(g, 0, target) != expected {
+            if graph.dijkstra(graph.one_way(g), 0, target) != expected {
                 return Error("round \(round), target \(target)")
+            }
+            if two_way_path(g, 0, target, mut scratch) != expected {
+                return Error("round \(round), target \(target), from both ends")
             }
         }
     }
@@ -587,6 +613,7 @@ fn small_graphs_match_a_textbook_dijkstra() -> Result[(), String] {
 fn kronecker_routes_keep_cost_and_tie_order() -> Result[(), String] {
     let n = 256u64
     let edges = kronecker(8, 8, 27)
+    let mut scratch = graph.bidir_scratch(n)
     for (
         both,
         least,
@@ -621,6 +648,7 @@ fn kronecker_routes_keep_cost_and_tie_order() -> Result[(), String] {
             graph.Directed
         }
         let g = fixture(n, direction, weighted)
+        let two = graph.two_way(clone(g))
         for source in [0u64, 37u64] {
             let paths = settled(n, arcs, source)
             for target in 0 .. n {
@@ -629,6 +657,7 @@ fn kronecker_routes_keep_cost_and_tie_order() -> Result[(), String] {
                 assert(graph.reachable(g, source, target) == Ok(shortest != None))
                 assert(graph.shortest_path_bfs(g, source, target) == Ok(take shortest))
                 assert(graph.dijkstra(g, source, target) == Ok(clone(paths[target])))
+                assert(two_way_path(two, source, target, mut scratch) == Ok(clone(paths[target])))
             }
         }
     }

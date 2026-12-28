@@ -18,7 +18,7 @@ jobs:
     with:
       seed: bootstrap-58019dfa
       seed-sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
-      floors: '{".": 18}'
+      floors: '{".": 23}'
       required: |-
         hirsel.ai/graph@1/graph_laws/empty_graph
         hirsel.ai/graph@1/graph_laws/kahn_always_takes_the_smallest_ready_index
@@ -35,6 +35,11 @@ jobs:
         hirsel.ai/graph@1/graph_laws/all_directed_graphs_on_three_vertices
         hirsel.ai/graph@1/graph_laws/closure_matches_full_edge_relaxation
         hirsel.ai/graph@1/graph_laws/kronecker_routes_keep_cost_and_tie_order
+        hirsel.ai/graph@1/graph_laws/guided_searches_match_a_textbook_astar_and_dijkstra
+        hirsel.ai/graph@1/graph_laws/grid_routes_match_a_textbook_dijkstra
+        hirsel.ai/graph@1/graph_laws/repaired_fields_match_full_relaxation
+        hirsel.ai/graph@1/graph_laws/repaired_grids_match_a_new_build
+        hirsel.ai/graph@1/graph_laws/refused_edits_leave_the_field_and_work_counts_what_was_lost
         hirsel.ai/graph@1/union_find_laws/invalid_ids_never_join_or_alias
         hirsel.ai/graph@1/union_find_laws/balanced_merges_and_growth
         hirsel.ai/graph@1/union_find_laws/every_pair_matches_flat_partition_after_each_merge
