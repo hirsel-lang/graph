@@ -164,8 +164,11 @@ scanned twice the arcs of the graph, it starts again with one cost per bucket
 and a 64-way bitmap tree that puts vertices of equal cost in order. Topological
 order keeps its ready vertices in the same kind of tree.
 
-A* and bidirectional search keep their queues in indexed heaps, so scratch space
-stays linear in the vertices. A pair for a directed graph holds the graph twice.
+A* and bidirectional search link their open vertices into lists by the highest
+base-64 digit in which a key differs from the least one. A* orders the vertices of
+the least sum in a small heap. An indexed heap takes the vertices whose sum falls,
+and those with estimates of 2^32 or more. Scratch space stays linear in the
+vertices. A pair for a directed graph holds the graph twice.
 A field takes 16 bytes per arc of a directed graph and 8 per arc of an undirected
 one, plus linear space per vertex. A row that outgrows its room moves to the end
 of the arcs, and its old room is not used again.

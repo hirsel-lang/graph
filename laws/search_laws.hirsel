@@ -130,7 +130,7 @@ fn guided_searches_match_a_textbook_astar_and_dijkstra() -> Result[(), String] {
             list.push(mut turned, w(arc.to, arc.from, arc.weight))
         }
         let rest = settled(n, turned, target)
-        for kind in 0u64 .. 5 {
+        for kind in 0u64 .. 6 {
             let mut estimates: List[u64] = list.new()
             for v in 0 .. n {
                 let exact = match rest[v] {
@@ -144,6 +144,7 @@ fn guided_searches_match_a_textbook_astar_and_dijkstra() -> Result[(), String] {
                     // Admissible, but it can fall by more than the weight of an arc.
                     3 => exact / 4 * roll(mut seed, 5),
                     // Too high.
+                    4 => 0xFFFF_FFFE + roll(mut seed, 4),
                     _ => int.saturating_add(exact, roll(mut seed, 9)),
                 }
                 list.push(mut estimates, estimate)

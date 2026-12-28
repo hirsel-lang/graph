@@ -1,26 +1,14 @@
 // Point-to-point searches that allocate nothing. The caller keeps their scratch space.
 
-type Label {
-    cost: u64,
-    previous: u32,
-    // The label belongs to the search of this round. Others are stale.
-    round: u32,
-}
-
-fn next_round(mut labels: List[Label], mut round: u32) noalloc {
-    if round == LAST {
-        list.fill_slice(mut labels, 0, list.len(labels), Label(cost: 0, previous: 0, round: 0))
-        round = 0
-    }
-    round += 1
-}
-
 /// Scratch space of `astar`. It keeps the path of the last search.
 pub opaque type AStarScratch {
     round: u32,
-    labels: List[Label],
-    // By estimated total, then greatest cost.
-    open: vertex_heap.Heap[(u64, u64)],
+    nodes: List[levels.Node],
+    later: levels.Levels,
+    // The vertices of the level by estimate, then ID.
+    near: List[u64],
+    // Those that the others have no place for.
+    odd: vertex_heap.Heap,
     path: List[u64],
     length: u64,
 }
@@ -29,8 +17,10 @@ pub opaque type AStarScratch {
 pub fn astar_scratch(n: u64) -> AStarScratch {
     AStarScratch(
         round: 0,
-        labels: list.filled(n, Label(cost: 0, previous: 0, round: 0)),
-        open: vertex_heap.new(n, (0u64, 0u64)),
+        nodes: levels.nodes(n),
+        later: levels.new(0),
+        near: list.filled(n, 0),
+        odd: vertex_heap.new(n),
         path: list.filled(n, 0),
         length: 0,
     )
@@ -48,30 +38,49 @@ pub fn astar_path(s: AStarScratch) -> View[List[u64]] in s noalloc {
 /// distance if arcs join cells that share an edge and cost at least 1.
 pub scoped type Estimate = Table(View[List[u64]]) | Manhattan(u64)
 
-fn estimate(by: Estimate, v: u64, target: u64) -> u64 noalloc {
-    match by {
-        Table(rest) => if v < list.len(rest) {
-            rest[v]
-        } else {
-            0
-        },
-        Manhattan(width) => manhattan(width, v, target),
+// A grid seen from the target. The row of an ID is the high half of its product with the inverse
+// of the width. Without a grid the inverse is zero, and estimates come from a table.
+type Grid: plain {
+    inverse: u64,
+    width: u64,
+    row: u64,
+    column: u64,
+}
+
+fn grid(by: Estimate, target: u64) -> Grid noalloc {
+    let Manhattan(given) = by else {
+        return Grid(inverse: 0, width: 0, row: 0, column: 0)
+    }
+    if given == 0 {
+        return Grid(inverse: 0, width: 0, row: 0, column: 0)
+    }
+    // One column and one row have the same distances.
+    let width = if given == 1 {
+        MAX
+    } else {
+        given
+    }
+    Grid(inverse: MAX / width + 1, width, row: target / width, column: target % width)
+}
+
+fn estimate(by: Grid, table: List[u64], v: u32) -> u64 noalloc {
+    if by.inverse != 0 {
+        steps(by, int.widen(v))
+    } else if int.widen(v) < list.len(table) {
+        table[v]
+    } else {
+        0
     }
 }
 
-fn manhattan(width: u64, a: u64, b: u64) -> u64 noalloc {
-    if width == 0 {
-        return 0
-    }
-    let rows = order.max(a / width, b / width) - order.min(a / width, b / width)
-    rows + order.max(a % width, b % width) - order.min(a % width, b % width)
+fn steps(by: Grid, v: u64) -> u64 noalloc {
+    let (row, _) = int.mul_wide(by.inverse, v)
+    let column = int.wrapping_sub(v, int.wrapping_mul(row, by.width))
+    int.wrapping_add(apart(row, by.row), apart(column, by.column))
 }
 
-fn estimated(cost: u64, rest: u64) -> (u64, u64) noalloc {
-    if rest >= MAX - cost {
-        return (MAX, MAX)
-    }
-    (cost + rest, MAX - cost)
+fn apart(a: u64, b: u64) -> u64 noalloc {
+    int.wrapping_sub(order.max(a, b), order.min(a, b))
 }
 
 /// The cost of a cheapest path, whose vertices `astar_path` then returns.
@@ -91,54 +100,236 @@ pub fn astar(
 ) -> Result[Option[u64], GraphError] noalloc {
     s.length = 0
     validate(g, source, target)?
-    if list.len(s.labels) < vertex_count(g) {
+    if list.len(s.nodes) < vertex_count(g) {
         return Error(ScratchTooSmall)
     }
-    next_round(mut s.labels, mut s.round)
-    vertex_heap.clear(mut s.open)
-    let round = s.round
-    let root: u32 = int.truncate(source)
-    s.labels[source] = Label(cost: 0, previous: root, round)
-    vertex_heap.lower(mut s.open, root, estimated(0, estimate(by, source, target)))
+    levels.next_round(mut s.nodes, mut s.round)
     let mut overflow = false
-    while let Some(slot) = vertex_heap.pop(mut s.open) {
-        let v: u64 = int.widen(slot.vertex)
-        let cost = s.labels[v].cost
-        if v == target {
-            trace(mut s, source, target)
-            return Ok(Some(cost))
-        }
-        for i in g.offsets[v] .. g.offsets[v + 1] {
-            let weight = g.weight[i]
-            if weight > MAX - cost {
-                overflow = true
-                continue
-            }
-            let candidate = cost + weight
-            let w = g.to[i]
-            let old = s.labels[w]
-            if old.round == round && old.cost <= candidate {
-                continue
-            }
-            s.labels[w] = Label(cost: candidate, previous: slot.vertex, round)
-            vertex_heap.lower(
-                mut s.open,
-                w,
-                estimated(candidate, estimate(by, int.widen(w), target)),
-            )
-        }
+    let table = match by {
+        Table(rest) => list.slice(rest, 0, list.len(rest)),
+        Manhattan(_) => list.slice(g.weight, 0, 0),
     }
-    if overflow && floods(g, source, target, mut s.labels, mut s.round, mut s.path) {
+    let to: u32 = int.truncate(target)
+    if let Some(cost) = guided(g, source, to, grid(by, target), table, mut s, mut overflow) {
+        trace(mut s, source, target)
+        return Ok(Some(cost))
+    }
+    if overflow && floods(g, source, target, mut s.nodes, 1, mut s.round, mut s.path) {
         return Error(DistanceOverflow)
     }
     Ok(None)
+}
+
+// At a level, vertices settle by estimate and then ID. The heap for that has one word for each, so
+// it takes estimates below 2^32. A vertex with a greater one is odd, and so is one whose sum is
+// below the level, which takes an estimate that is not consistent. Sums stop at 2^64 - 1, and all
+// vertices of that level are odd.
+fn guided(
+    g: Graph,
+    source: u64,
+    target: u32,
+    by: Grid,
+    table: List[u64],
+    mut s: AStarScratch,
+    mut overflow: bool,
+) -> Option[u64] noalloc {
+    let round = s.round
+    let root: u32 = int.truncate(source)
+    levels.clear(mut s.later)
+    s.odd.size = 0
+    let rest = estimate(by, table, root)
+    s.nodes[source] = levels.Node(cost: 0, rest, previous: root, round, next: LAST, back: LAST)
+    let _ = levels.join(mut s.later, mut s.nodes, root, rest)
+    let mut size = 0u64
+    // The first of the vertices that the last one put at the level. It seldom has to enter the heap.
+    let mut first = MAX
+    let mut level = 0u64
+    let mut bound = 0u64
+    loop {
+        let mut v = 0u32
+        let mut odd = false
+        if first != MAX {
+            if s.odd.size > 0 {
+                push_near(mut s.near, mut size, first)
+                first = MAX
+                continue
+            }
+            if size > 0 && s.near[0] < first {
+                v = int.truncate(s.near[0])
+                sink(mut s.near, size, first)
+            } else {
+                v = int.truncate(first)
+            }
+            first = MAX
+        } else if size == 0 && s.odd.size == 0 {
+            v = levels.pull(mut s.later, mut s.nodes)
+            if v == LAST {
+                return None
+            }
+            level = s.later.level
+            bound = if level == MAX {
+                0
+            } else {
+                0x1_0000_0000
+            }
+            // Most levels have one vertex if few sums are equal.
+            if s.nodes[v].next != LAST {
+                while v != LAST {
+                    let next = s.nodes[v].next
+                    if s.nodes[v].rest < bound {
+                        push_near(mut s.near, mut size, s.nodes[v].rest << 32 | int.widen(v))
+                    } else {
+                        vertex_heap.lower(mut s.odd, mut s.nodes, v)
+                    }
+                    v = next
+                }
+                continue
+            }
+        } else if s.odd.size > 0 && (size == 0 || levels.key(s.nodes[s.odd.slots[0]]) < level) {
+            v = vertex_heap.pop(mut s.odd, mut s.nodes)
+            odd = true
+        } else {
+            v = int.truncate(s.near[0])
+            size -= 1
+            let last = s.near[size]
+            sink(mut s.near, size, last)
+        }
+        let node = s.nodes[v]
+        // Its cost has fallen since, and it settled before the others.
+        if levels.key(node) != level && !odd {
+            continue
+        }
+        let cost = node.cost
+        if v == target {
+            return Some(cost)
+        }
+        let start: u64 = int.widen(g.offsets[v])
+        let end: u64 = int.widen(g.offsets[int.widen(v) + 1])
+        let to = list.slice(g.to, start, end)
+        let weights = list.slice(g.weight, start, end)
+        for i in 0 .. list.len(to) {
+            let next = int.wrapping_add(cost, weights[i])
+            if next < cost {
+                overflow = true
+                continue
+            }
+            let w = to[i]
+            let mut rest = 0u64
+            if s.nodes[w].round != round {
+                rest = estimate(by, table, w)
+            } else {
+                if s.nodes[w].cost <= next {
+                    continue
+                }
+                rest = s.nodes[w].rest
+                let key = s.nodes[w].cost + rest
+                if key > level {
+                    levels.leave(mut s.later, mut s.nodes, w, key)
+                }
+                if key == MAX {
+                    rest = estimate(by, table, w)
+                }
+            }
+            let mut key = int.wrapping_add(next, rest)
+            if key < next {
+                rest = MAX - next
+                key = MAX
+            }
+            if key > level {
+                let after = levels.join(mut s.later, mut s.nodes, w, key)
+                s.nodes[
+                    w
+                ] = levels.Node(cost: next, rest, previous: v, round, next: after, back: LAST)
+                continue
+            }
+            s.nodes[w].cost = next
+            s.nodes[w].rest = rest
+            s.nodes[w].previous = v
+            s.nodes[w].round = round
+            if key == level && rest < bound {
+                let x = rest << 32 | int.widen(w)
+                if first != MAX {
+                    push_near(mut s.near, mut size, order.max(first, x))
+                }
+                first = order.min(first, x)
+            } else {
+                vertex_heap.lower(mut s.odd, mut s.nodes, w)
+            }
+        }
+    }
+}
+
+// A four-way heap of whole numbers.
+fn push_near(mut near: List[u64], mut size: u64, x: u64) noalloc {
+    size += 1
+    rise(mut near, size - 1, x)
+}
+
+fn rise(mut near: List[u64], from: u64, x: u64) noalloc {
+    let mut at = from
+    while at > 0 {
+        let above = (at - 1) / 4
+        if near[above] < x {
+            break
+        }
+        near[at] = near[above]
+        at = above
+    }
+    near[at] = x
+}
+
+// Put a number in the place of the least. The hole sinks all the way before the number fills it,
+// which seldom has to rise far.
+fn sink(mut near: List[u64], size: u64, x: u64) noalloc {
+    let mut at = 0u64
+    loop {
+        let start = at << 2 | 1
+        if start >= size {
+            break
+        }
+        let mut child = start
+        let mut least = near[start]
+        if int.wrapping_add(start, 3) < size {
+            let b = near[start + 1]
+            let c = near[start + 2]
+            let d = near[start + 3]
+            let left = if b < least {
+                start + 1
+            } else {
+                start
+            }
+            let right = if d < c {
+                start + 3
+            } else {
+                start + 2
+            }
+            least = order.min(least, b)
+            let other = order.min(c, d)
+            child = if other < least {
+                right
+            } else {
+                left
+            }
+            least = order.min(least, other)
+        } else {
+            for i in start + 1 .. size {
+                if near[i] < least {
+                    child = i
+                    least = near[i]
+                }
+            }
+        }
+        near[at] = least
+        at = child
+    }
+    rise(mut near, at, x)
 }
 
 fn trace(mut s: AStarScratch, source: u64, target: u64) noalloc {
     let mut count = 1u64
     let mut v = target
     while v != source {
-        v = int.widen(s.labels[v].previous)
+        v = int.widen(s.nodes[v].previous)
         count += 1
     }
     s.length = count
@@ -146,7 +337,7 @@ fn trace(mut s: AStarScratch, source: u64, target: u64) noalloc {
     while count > 0 {
         count -= 1
         s.path[count] = v
-        v = int.widen(s.labels[v].previous)
+        v = int.widen(s.nodes[v].previous)
     }
 }
 
@@ -155,13 +346,13 @@ fn floods(
     g: Graph,
     source: u64,
     target: u64,
-    mut labels: List[Label],
+    mut nodes: List[levels.Node],
+    step: u64,
     mut round: u32,
     mut stack: List[u64],
 ) -> bool noalloc {
-    next_round(mut labels, mut round)
-    let seen = Label(cost: 0, previous: 0, round)
-    labels[source] = seen
+    levels.next_round(mut nodes, mut round)
+    nodes[source * step].round = round
     stack[0] = source
     let mut size = 1u64
     while size > 0 {
@@ -169,20 +360,22 @@ fn floods(
         let v = stack[size]
         for i in g.offsets[v] .. g.offsets[v + 1] {
             let w: u64 = int.widen(g.to[i])
-            if labels[w].round != round {
-                labels[w] = seen
+            if nodes[w * step].round != round {
+                nodes[w * step].round = round
                 stack[size] = w
                 size += 1
             }
         }
     }
-    labels[target].round == round
+    nodes[target * step].round == round
 }
 
 /// A graph and its reverse, for searches from both ends. An undirected graph is its own reverse.
 pub opaque type TwoWay {
     graph: Graph,
     reverse: Option[Graph],
+    // The least weight.
+    least: u64,
 }
 
 pub fn two_way(take g: Graph) -> TwoWay {
@@ -191,7 +384,11 @@ pub fn two_way(take g: Graph) -> TwoWay {
     } else {
         Some(reversed(g))
     }
-    TwoWay(graph: take g, reverse: take reverse)
+    let mut least = MAX
+    for weight in g.weight {
+        least = order.min(least, weight)
+    }
+    TwoWay(graph: take g, reverse: take reverse, least)
 }
 
 /// The graph that `two_way` took.
@@ -229,45 +426,37 @@ pub fn reversed(g: Graph) -> Graph {
 // A vertex that `rank` has yet to number.
 const CLOSED: u32 = 0xFFFF_FFFE
 
-type End {
-    labels: List[Label],
-    open: vertex_heap.Heap[u64],
-}
-
-fn end(n: u64) -> End {
-    End(
-        labels: list.filled(n, Label(cost: 0, previous: 0, round: 0)),
-        open: vertex_heap.new(n, 0u64),
-    )
-}
-
 /// Scratch space of `bidirectional`. It keeps the path of the last search.
 pub opaque type BidirScratch {
     round: u32,
-    ahead: End,
-    behind: End,
-    // The best total so far and the vertices where it was found.
-    found: bool,
+    // Two for each vertex: ahead of the source, then behind the target.
+    nodes: List[levels.Node],
+    ahead: levels.Levels,
+    behind: levels.Levels,
+    // The best total so far and the vertices where it was found. None if there is no path yet.
     best: u64,
-    stack: List[u32],
     size: u64,
+    stack: List[u32],
     overflow: bool,
+    // Vertices of one cost by ID.
+    tied: vertex_heap.Heap,
     // The path is at the end.
     path: List[u64],
     start: u64,
 }
 
-/// Scratch space for graphs of up to n vertices.
+/// Scratch space for graphs of up to n vertices, but no more than 2^31.
 pub fn bidir_scratch(n: u64) -> BidirScratch {
     BidirScratch(
         round: 0,
-        ahead: end(n),
-        behind: end(n),
-        found: false,
+        nodes: levels.nodes(2 * n),
+        ahead: levels.new(0),
+        behind: levels.new(0),
         best: 0,
-        stack: list.filled(n, 0),
         size: 0,
+        stack: list.filled(n, 0),
         overflow: false,
+        tied: vertex_heap.new(n),
         path: list.filled(n, 0),
         start: n,
     )
@@ -282,7 +471,7 @@ pub fn bidir_path(s: BidirScratch) -> View[List[u64]] in s noalloc {
 /// `dijkstra`, ties included.
 ///
 /// Searches from both ends until no path of the same cost can be missing. Each vertex on a
-/// cheapest path is then settled on at least one side.
+/// cheapest path then has its cost from the source or to the target.
 pub fn bidirectional(
     g: TwoWay,
     source: u64,
@@ -291,7 +480,7 @@ pub fn bidirectional(
 ) -> Result[Option[u64], GraphError] noalloc {
     s.start = list.len(s.path)
     validate(g.graph, source, target)?
-    if list.len(s.path) < vertex_count(g.graph) {
+    if list.len(s.path) < vertex_count(g.graph) || vertex_count(g.graph) > 0x8000_0000 {
         return Error(ScratchTooSmall)
     }
     if source == target {
@@ -299,70 +488,90 @@ pub fn bidirectional(
         s.path[s.start] = source
         return Ok(Some(0))
     }
-    // Both sides count rounds together.
-    let mut round = s.round
-    next_round(mut s.ahead.labels, mut round)
-    next_round(mut s.behind.labels, mut s.round)
-    begin(mut s.ahead, int.truncate(source), round)
-    begin(mut s.behind, int.truncate(target), round)
-    s.found = false
+    levels.next_round(mut s.nodes, mut s.round)
     s.best = MAX
     s.size = 0
     s.overflow = false
     match g.reverse {
-        Some(reverse) => join(g.graph, reverse, source, target, mut s),
-        None => join(g.graph, g.graph, source, target, mut s),
+        Some(reverse) => join(g.graph, reverse, g.least, source, target, mut s),
+        None => join(g.graph, g.graph, g.least, source, target, mut s),
     }
 }
 
-fn begin(mut end: End, root: u32, round: u32) noalloc {
-    end.labels[root] = Label(cost: 0, previous: LAST, round)
-    vertex_heap.clear(mut end.open)
-    vertex_heap.lower(mut end.open, root, 0)
+fn begin(
+    mut later: levels.Levels,
+    mut nodes: List[levels.Node],
+    root: u64,
+    round: u32,
+    shift: u64,
+) noalloc {
+    levels.clear(mut later)
+    later.shift = shift
+    nodes[root] = levels.Node(cost: 0, rest: 0, previous: LAST, round, next: LAST, back: LAST)
 }
 
+type Front: plain {
+    // The list of the vertices to settle next, which are those of the level.
+    first: u32,
+    // The number of vertices that are open.
+    open: u64,
+}
+
+// A path that is still missing leaves the settled vertices of the source before it reaches those
+// of the target, over an arc between two vertices that are open. So it costs at least the levels
+// of both sides and the least weight.
+//
+// Costs that differ by less than the least weight cannot improve each other, so a level takes them
+// together.
 fn join(
     g: Graph,
     reverse: Graph,
+    least: u64,
     source: u64,
     target: u64,
     mut s: BidirScratch,
 ) -> Result[Option[u64], GraphError] noalloc {
-    while let (
-        Some(near),
-        Some(far),
-    ) = (vertex_heap.least(s.ahead.open), vertex_heap.least(s.behind.open)) {
-        if s.found && (far.key > s.best || near.key > s.best - far.key) {
+    let shift: u64 = 63 - int.widen(int.leading_zeros(least | 1))
+    begin(mut s.ahead, mut s.nodes, 2 * source, s.round, shift)
+    begin(mut s.behind, mut s.nodes, 2 * target + 1, s.round, shift)
+    let mut ahead = Front(first: int.truncate(2 * source), open: 1)
+    let mut behind = Front(first: int.truncate(2 * target + 1), open: 1)
+    while ahead.first != LAST && behind.first != LAST {
+        let near = s.ahead.level << shift
+        let far = s.behind.level << shift
+        if s.size > 0 && (near > s.best || far > s.best - near || least > s.best - near - far) {
             break
         }
-        if s.ahead.open.size <= s.behind.open.size {
+        if ahead.open <= behind.open {
             settle(
                 g,
-                mut s.ahead,
-                s.behind.labels,
+                0,
                 s.round,
-                mut s.found,
+                mut s.nodes,
+                mut s.ahead,
+                mut ahead,
                 mut s.best,
-                mut s.stack,
                 mut s.size,
+                mut s.stack,
                 mut s.overflow,
             )
         } else {
             settle(
                 reverse,
-                mut s.behind,
-                s.ahead.labels,
+                1,
                 s.round,
-                mut s.found,
+                mut s.nodes,
+                mut s.behind,
+                mut behind,
                 mut s.best,
-                mut s.stack,
                 mut s.size,
+                mut s.stack,
                 mut s.overflow,
             )
         }
     }
-    if !s.found {
-        if s.overflow && floods(g, source, target, mut s.ahead.labels, mut s.round, mut s.path) {
+    if s.size == 0 {
+        if s.overflow && floods(g, source, target, mut s.nodes, 2, mut s.round, mut s.path) {
             return Error(DistanceOverflow)
         }
         return Ok(None)
@@ -379,89 +588,127 @@ fn join(
     Ok(Some(s.best))
 }
 
+// Settle the first list of a side and take the next one. Side 0 is ahead of the source, side 1
+// behind the target.
 fn settle(
     g: Graph,
-    mut own: End,
-    other: List[Label],
+    side: u32,
     round: u32,
-    mut found: bool,
+    mut nodes: List[levels.Node],
+    mut later: levels.Levels,
+    mut front: Front,
     mut best: u64,
-    mut stack: List[u32],
     mut size: u64,
+    mut stack: List[u32],
     mut overflow: bool,
 ) noalloc {
-    let Some(slot) = vertex_heap.pop(mut own.open) else {
-        return
-    }
-    let v: u64 = int.widen(slot.vertex)
-    let cost = slot.key
-    for i in g.offsets[v] .. g.offsets[v + 1] {
-        let weight = g.weight[i]
-        if weight > MAX - cost {
-            overflow = true
+    let mut waiting = front.open
+    let mut limit = best
+    let mut at = front.first
+    while at != LAST {
+        let v = at / 2
+        let cost = nodes[at].cost
+        at = nodes[at].next
+        waiting = int.wrapping_sub(waiting, 1)
+        if cost > limit {
             continue
         }
-        let candidate = cost + weight
-        let w = g.to[i]
-        let old = own.labels[w]
-        if candidate > best || (old.round == round && old.cost <= candidate) {
-            continue
-        }
-        own.labels[w] = Label(cost: candidate, previous: LAST, round)
-        vertex_heap.lower(mut own.open, w, candidate)
-        let met = other[w]
-        if met.round != round {
-            continue
-        }
-        if met.cost > MAX - candidate {
-            overflow = true
-            continue
-        }
-        let total = candidate + met.cost
-        if !found || total < best {
-            found = true
-            best = total
-            size = 0
-        }
-        if total == best {
-            stack[size] = w
+        let mut room = limit - cost
+        let start: u64 = int.widen(g.offsets[v])
+        let end: u64 = int.widen(g.offsets[int.widen(v) + 1])
+        let to = list.slice(g.to, start, end)
+        let weights = list.slice(g.weight, start, end)
+        for i in 0 .. list.len(to) {
+            let weight = weights[i]
+            if weight > room {
+                if int.wrapping_add(cost, weight) < cost {
+                    overflow = true
+                }
+                continue
+            }
+            let next = int.wrapping_add(cost, weight)
+            let w = to[i] << 1 | side
+            if nodes[w].round == round {
+                if nodes[w].cost <= next {
+                    continue
+                }
+                let old = nodes[w].cost
+                levels.leave(mut later, mut nodes, w, old)
+            } else {
+                waiting = int.wrapping_add(waiting, 1)
+            }
+            let after = levels.join(mut later, mut nodes, w, next)
+            nodes[
+                w
+            ] = levels.Node(cost: next, rest: 0, previous: LAST, round, next: after, back: LAST)
+            let other = w ^ 1
+            if nodes[other].round != round {
+                continue
+            }
+            let rest = nodes[other].cost
+            if rest > limit - next {
+                if rest > MAX - next {
+                    overflow = true
+                }
+                continue
+            }
+            let total = int.wrapping_add(next, rest)
+            if total < limit {
+                limit = total
+                room = total - cost
+                size = 0
+            }
+            stack[size] = w / 2
             size += 1
         }
     }
+    best = limit
+    front.open = waiting
+    front.first = levels.pull(mut later, mut nodes)
+}
+
+fn ahead(s: BidirScratch, v: u32) -> levels.Node noalloc {
+    s.nodes[v << 1]
+}
+
+fn behind(s: BidirScratch, v: u32) -> levels.Node noalloc {
+    s.nodes[v << 1 | 1]
 }
 
 // Give the vertices of all cheapest paths past the meeting points their cost from the source.
 fn carry(g: Graph, mut s: BidirScratch) noalloc {
     while s.size > 0 {
         s.size -= 1
-        let v: u64 = int.widen(s.stack[s.size])
-        let rest = s.behind.labels[v].cost
-        for i in g.offsets[v] .. g.offsets[v + 1] {
+        let v = s.stack[s.size]
+        let rest = behind(s, v).cost
+        for i in g.offsets[v] .. g.offsets[int.widen(v) + 1] {
             let w = g.to[i]
-            let label = s.behind.labels[w]
-            if label.round != s.round || label.cost > rest || rest - label.cost != g.weight[i] {
+            let node = behind(s, w)
+            if !leads(node, s.round, g.weight[i], rest) {
                 continue
             }
-            let cost = s.best - label.cost
-            let old = s.ahead.labels[w]
+            let cost = s.best - node.cost
+            let old = ahead(s, w)
             if old.round == s.round && old.cost == cost {
                 continue
             }
-            s.ahead.labels[w] = Label(cost, previous: LAST, round: s.round)
+            s.nodes[
+                2 * w
+            ] = levels.Node(cost, rest: 0, previous: LAST, round: s.round, next: 0, back: 0)
             s.stack[s.size] = w
             s.size += 1
         }
     }
 }
 
-fn leads(label: Label, round: u32, weight: u64, cost: u64) -> bool noalloc {
-    label.round == round && label.cost <= cost && cost - label.cost == weight
+fn leads(node: levels.Node, round: u32, weight: u64, cost: u64) -> bool noalloc {
+    node.round == round && node.cost <= cost && cost - node.cost == weight
 }
 
 // The vertex that Dijkstra settles first of those before v on a cheapest path. Of those with the
 // least cost, that is the lowest unless arcs of weight zero join vertices of that cost.
 fn predecessor(g: Graph, reverse: Graph, mut s: BidirScratch, source: u32, v: u32) -> u32 noalloc {
-    let cost = s.ahead.labels[v].cost
+    let cost = ahead(s, v).cost
     let start = reverse.offsets[v]
     let end = reverse.offsets[int.widen(v) + 1]
     let mut from = LAST
@@ -469,26 +716,26 @@ fn predecessor(g: Graph, reverse: Graph, mut s: BidirScratch, source: u32, v: u3
     let mut single = true
     for i in start .. end {
         let u = reverse.to[i]
-        let label = s.ahead.labels[u]
-        if !leads(label, s.round, reverse.weight[i], cost) || (from != LAST && label.cost > least) {
+        let node = ahead(s, u)
+        if !leads(node, s.round, reverse.weight[i], cost) || (from != LAST && node.cost > least) {
             continue
         }
-        single = from == LAST || label.cost < least || (single && u == from)
+        single = from == LAST || node.cost < least || (single && u == from)
         from = u
-        least = label.cost
+        least = node.cost
     }
     if single {
         return from
     }
-    if s.ahead.labels[from].previous == LAST {
+    if ahead(s, from).previous == LAST {
         rank(g, reverse, mut s, source, v, least)
     }
     for i in start .. end {
         let u = reverse.to[i]
-        let label = s.ahead.labels[u]
-        if leads(label, s.round, reverse.weight[i], cost)
-            && label.cost == least
-            && label.previous < s.ahead.labels[from].previous {
+        let node = ahead(s, u)
+        if leads(node, s.round, reverse.weight[i], cost)
+            && node.cost == least
+            && node.previous < ahead(s, from).previous {
             from = u
         }
     }
@@ -499,16 +746,16 @@ fn predecessor(g: Graph, reverse: Graph, mut s: BidirScratch, source: u32, v: u3
 // the order in which Dijkstra settles them. It takes the lowest open ID, and a vertex opens at the
 // start only if an arc of positive weight leads to it. The numbers take the place of predecessors.
 fn rank(g: Graph, reverse: Graph, mut s: BidirScratch, source: u32, v: u32, level: u64) noalloc {
-    vertex_heap.clear(mut s.ahead.open)
-    let cost = s.ahead.labels[v].cost
+    s.tied.size = 0
+    let cost = ahead(s, v).cost
     let mut size = 0u64
     for i in reverse.offsets[v] .. reverse.offsets[int.widen(v) + 1] {
         let u = reverse.to[i]
-        let label = s.ahead.labels[u]
-        if leads(label, s.round, reverse.weight[i], cost)
-            && label.cost == level
-            && label.previous == LAST {
-            s.ahead.labels[u].previous = CLOSED
+        let node = ahead(s, u)
+        if leads(node, s.round, reverse.weight[i], cost)
+            && node.cost == level
+            && node.previous == LAST {
+            s.nodes[2 * u].previous = CLOSED
             s.stack[size] = u
             size += 1
         }
@@ -519,35 +766,35 @@ fn rank(g: Graph, reverse: Graph, mut s: BidirScratch, source: u32, v: u32, leve
         let mut open = w == source
         for i in reverse.offsets[w] .. reverse.offsets[int.widen(w) + 1] {
             let u = reverse.to[i]
-            let label = s.ahead.labels[u]
-            if !leads(label, s.round, reverse.weight[i], level) {
+            let node = ahead(s, u)
+            if !leads(node, s.round, reverse.weight[i], level) {
                 continue
             }
-            if label.cost != level {
+            if node.cost != level {
                 open = true
-            } else if label.previous == LAST {
-                s.ahead.labels[u].previous = CLOSED
+            } else if node.previous == LAST {
+                s.nodes[2 * u].previous = CLOSED
                 s.stack[size] = u
                 size += 1
             }
         }
         if open {
-            vertex_heap.lower(mut s.ahead.open, w, 0)
+            vertex_heap.lower(mut s.tied, mut s.nodes, 2 * w)
         }
     }
     let mut count = 0u32
-    while let Some(slot) = vertex_heap.pop(mut s.ahead.open) {
-        let u = slot.vertex
-        s.ahead.labels[u].previous = count
+    while s.tied.size > 0 {
+        let u = vertex_heap.pop(mut s.tied, mut s.nodes) / 2
+        s.nodes[2 * u].previous = count
         count += 1
         for i in g.offsets[u] .. g.offsets[int.widen(u) + 1] {
             let w = g.to[i]
-            let label = s.ahead.labels[w]
+            let node = ahead(s, w)
             if g.weight[i] == 0
-                && label.round == s.round
-                && label.cost == level
-                && label.previous == CLOSED {
-                vertex_heap.lower(mut s.ahead.open, w, 0)
+                && node.round == s.round
+                && node.cost == level
+                && node.previous == CLOSED {
+                vertex_heap.lower(mut s.tied, mut s.nodes, 2 * w)
             }
         }
     }

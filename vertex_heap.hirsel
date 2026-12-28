@@ -1,76 +1,58 @@
-//! An indexed four-way heap of vertices. Its storage is fixed when it is made.
+//! An indexed four-way heap of vertices in the order of their nodes: by key, then rest, then ID.
+//! Vertices whose key is 2^64 - 1 are in order of ID only. A node's next is its slot.
 
-pkg type Slot[K: ordered + key + plain] {
-    key: K,
-    vertex: u32,
-}
-
-pkg type Heap[K: ordered + key + plain] {
+pkg type Heap {
     size: u64,
-    slots: List[Slot[K]],
-    // The slot of each vertex, or ABSENT.
-    place: List[u32],
+    slots: List[u32],
 }
 
-const ABSENT: u32 = 0xFFFF_FFFF
-
-pkg fn new[K: ordered + key + plain](n: u64, zero: K) -> Heap[K] {
-    Heap(size: 0, slots: list.filled(n, Slot(key: zero, vertex: 0)), place: list.filled(n, ABSENT))
+pkg fn new(n: u64) -> Heap {
+    Heap(size: 0, slots: list.filled(n, 0))
 }
 
-pkg fn clear[K: ordered + key + plain](mut h: Heap[K]) noalloc {
-    for i in 0 .. h.size {
-        h.place[h.slots[i].vertex] = ABSENT
+fn before(nodes: List[levels.Node], a: u32, b: u32) -> bool noalloc {
+    let x = nodes[a]
+    let y = nodes[b]
+    let key = levels.key(x)
+    if key != levels.key(y) {
+        return key < levels.key(y)
     }
-    h.size = 0
-}
-
-fn before[K: ordered + key + plain](a: Slot[K], b: Slot[K]) -> bool noalloc {
-    a.key < b.key || (a.key == b.key && a.vertex < b.vertex)
-}
-
-pkg fn least[K: ordered + key + plain](h: Heap[K]) -> Option[Slot[K]] noalloc {
-    if h.size == 0 {
-        return None
+    if x.rest != y.rest && key != 0xFFFF_FFFF_FFFF_FFFF {
+        return x.rest < y.rest
     }
-    Some(h.slots[0])
+    a < b
 }
 
-/// Add a vertex, or give one that waits a key no greater than its own.
-pkg fn lower[K: ordered + key + plain](mut h: Heap[K], vertex: u32, key: K) noalloc {
-    let slot = Slot(key, vertex)
-    let mut at: u64 = int.widen(h.place[vertex])
-    if h.place[vertex] == ABSENT {
-        at = h.size
-        h.size += 1
+/// Add a vertex, or move one that is there and whose cost fell.
+pkg fn lower(mut heap: Heap, mut nodes: List[levels.Node], v: u32) noalloc {
+    let mut at: u64 = int.widen(nodes[v].next)
+    if at >= heap.size || heap.slots[at] != v {
+        at = heap.size
+        heap.size += 1
     }
     while at > 0 {
         let above = (at - 1) / 4
-        let parent = h.slots[above]
-        if !before(slot, parent) {
+        let parent = heap.slots[above]
+        if !before(nodes, v, parent) {
             break
         }
-        h.slots[at] = parent
-        h.place[parent.vertex] = int.truncate(at)
+        put(mut heap, mut nodes, at, parent)
         at = above
     }
-    h.slots[at] = slot
-    h.place[vertex] = int.truncate(at)
+    put(mut heap, mut nodes, at, v)
 }
 
-/// Remove the vertex with the least key, and the lowest of those with equal keys.
-pkg fn pop[K: ordered + key + plain](mut h: Heap[K]) -> Option[Slot[K]] noalloc {
-    if h.size == 0 {
-        return None
-    }
-    let first = h.slots[0]
-    h.place[first.vertex] = ABSENT
-    h.size -= 1
-    let size = h.size
-    if size == 0 {
-        return Some(first)
-    }
-    let last = h.slots[size]
+fn put(mut heap: Heap, mut nodes: List[levels.Node], at: u64, v: u32) noalloc {
+    heap.slots[at] = v
+    nodes[v].next = int.truncate(at)
+}
+
+/// Remove the first vertex. The heap must not be empty.
+pkg fn pop(mut heap: Heap, mut nodes: List[levels.Node]) -> u32 noalloc {
+    let first = heap.slots[0]
+    heap.size -= 1
+    let size = heap.size
+    let last = heap.slots[size]
     let mut at = 0u64
     loop {
         let start = 4 * at + 1
@@ -78,22 +60,20 @@ pkg fn pop[K: ordered + key + plain](mut h: Heap[K]) -> Option[Slot[K]] noalloc 
             break
         }
         let mut child = start
-        let mut least = h.slots[start]
         for i in start + 1 .. order.min(start + 4, size) {
-            let other = h.slots[i]
-            if before(other, least) {
+            if before(nodes, heap.slots[i], heap.slots[child]) {
                 child = i
-                least = other
             }
         }
-        if !before(least, last) {
+        let least = heap.slots[child]
+        if !before(nodes, least, last) {
             break
         }
-        h.slots[at] = least
-        h.place[least.vertex] = int.truncate(at)
+        put(mut heap, mut nodes, at, least)
         at = child
     }
-    h.slots[at] = last
-    h.place[last.vertex] = int.truncate(at)
-    Some(first)
+    if size > 0 {
+        put(mut heap, mut nodes, at, last)
+    }
+    first
 }

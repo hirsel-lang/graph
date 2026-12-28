@@ -5,7 +5,7 @@ pkg_v1.Package(
     description: Some("Bounded deterministic directed and undirected graph algorithms."),
     topics: Some(["graph", "algorithms", "topological-sort", "scc", "shortest-path"]),
     charge: ChargeV1,
-    sources: [("graph.hirsel", "graph"), ("search.hirsel", "graph"), ("field.hirsel", "field"), ("vertex_heap.hirsel", "vertex_heap"), ("union_find.hirsel", "union_find")],
+    sources: [("graph.hirsel", "graph"), ("search.hirsel", "graph"), ("field.hirsel", "field"), ("levels.hirsel", "levels"), ("vertex_heap.hirsel", "vertex_heap"), ("union_find.hirsel", "union_find")],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
     tests: Some(Tests(
         sources: [("laws/graph_laws.hirsel", "graph_laws"), ("laws/search_laws.hirsel", "graph_laws"), ("laws/field_laws.hirsel", "graph_laws"), ("laws/union_find_laws.hirsel", "union_find_laws")],

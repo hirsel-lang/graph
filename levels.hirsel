@@ -1,0 +1,160 @@
+//! Vertices in order of their keys, waiting in lists that run through the nodes of a search.
+//!
+//! A vertex waits in the slot of the highest base-64 digit where its key differs from the level,
+//! which is at most the least key. So slots are in order of key, and a vertex moves to a lower
+//! digit when the level reaches its slot. Its list leads both ways, so it can leave at once when
+//! its cost falls.
+
+pkg type Node {
+    cost: u64,
+    // The key is the cost and this together, which must not exceed 2^64 - 1.
+    rest: u64,
+    previous: u32,
+    // The node belongs to the search of this round. Others are stale.
+    round: u32,
+    next: u32,
+    back: u32,
+}
+
+pkg type Levels {
+    level: u64,
+    // The low bits to leave out of a key.
+    shift: u64,
+    // A bit for each slot that is not empty.
+    filled: Inline[u64, 11],
+    heads: Inline[u32, 704],
+}
+
+pkg const NONE: u32 = 0xFFFF_FFFF
+
+const MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+pkg fn new(shift: u64) -> Levels {
+    Levels(level: 0, shift, filled: [0; 11], heads: [NONE; 704])
+}
+
+pkg fn nodes(n: u64) -> List[Node] {
+    list.filled(n, Node(cost: 0, rest: 0, previous: 0, round: 0, next: 0, back: 0))
+}
+
+pkg fn next_round(mut nodes: List[Node], mut round: u32) noalloc {
+    if round == NONE {
+        list.fill_slice(
+            mut nodes,
+            0,
+            list.len(nodes),
+            Node(cost: 0, rest: 0, previous: 0, round: 0, next: 0, back: 0),
+        )
+        round = 0
+    }
+    round += 1
+}
+
+pkg fn clear(mut later: Levels) noalloc {
+    for digit in 0 .. 11u64 {
+        while later.filled[digit] != 0 {
+            let filled = later.filled[digit]
+            later.heads[64 * digit + int.widen(int.trailing_zeros(filled))] = NONE
+            later.filled[digit] = filled & (filled - 1)
+        }
+    }
+    later.level = 0
+}
+
+pkg fn key(node: Node) -> u64 noalloc {
+    int.wrapping_add(node.cost, node.rest)
+}
+
+fn slot(level: u64, key: u64) -> u64 noalloc {
+    let differs = key ^ level
+    if differs < 64 {
+        return key % 64
+    }
+    let digit: u64 = (63 - int.widen(int.leading_zeros(differs))) / 6
+    64 * digit + ((key >> (6 * digit)) & 63)
+}
+
+/// Put a vertex whose key is not before the level first in a list. The rest of the list starts at
+/// the result, which must become the next of its node, whose back must become NONE.
+pkg fn join(mut later: Levels, mut nodes: List[Node], v: u32, key: u64) -> u32 noalloc {
+    let slot = slot(later.level, key >> (later.shift & 63))
+    let next = later.heads[slot]
+    later.heads[slot] = v
+    later.filled[slot / 64] |= 1u64 << (slot % 64)
+    if next != NONE {
+        nodes[next].back = v
+    }
+    next
+}
+
+/// Remove a vertex that waits with this key.
+pkg fn leave(mut later: Levels, mut nodes: List[Node], v: u32, key: u64) noalloc {
+    let next = nodes[v].next
+    let back = nodes[v].back
+    if next != NONE {
+        nodes[next].back = back
+    }
+    if back != NONE {
+        nodes[back].next = next
+        return
+    }
+    let slot = slot(later.level, key >> (later.shift & 63))
+    later.heads[slot] = next
+    if next == NONE {
+        later.filled[slot / 64] &= ~(1u64 << (slot % 64))
+    }
+}
+
+/// Move the level to the least key and take the list of its vertices. NONE if no vertex waits. More
+/// can come to wait at the level.
+pkg fn pull(mut later: Levels, mut nodes: List[Node]) -> u32 noalloc {
+    let lowest = later.filled[0]
+    if lowest != 0 {
+        let slot: u64 = int.widen(int.trailing_zeros(lowest))
+        later.filled[0] = lowest & (lowest - 1)
+        later.level = (later.level & ~63u64) | slot
+        let first = later.heads[slot]
+        later.heads[slot] = NONE
+        return first
+    }
+    for digit in 1 .. 11u64 {
+        let filled = later.filled[digit]
+        if filled == 0 {
+            continue
+        }
+        later.filled[digit] = filled & (filled - 1)
+        let slot = 64 * digit + int.widen(int.trailing_zeros(filled))
+        let list = later.heads[slot]
+        later.heads[slot] = NONE
+        return spread(mut later, mut nodes, list)
+    }
+    NONE
+}
+
+// Vertices of a slot that the level reaches differ from it in lower digits only.
+fn spread(mut later: Levels, mut nodes: List[Node], list: u32) -> u32 noalloc {
+    let mut least = MAX
+    let mut v = list
+    while v != NONE {
+        least = order.min(least, key(nodes[v]))
+        v = nodes[v].next
+    }
+    let level = least >> (later.shift & 63)
+    later.level = level
+    let mut first = NONE
+    v = list
+    while v != NONE {
+        let next = nodes[v].next
+        let key = key(nodes[v])
+        if key >> (later.shift & 63) == level {
+            nodes[v].next = first
+            first = v
+        } else {
+            let after = join(mut later, mut nodes, v, key)
+            nodes[v].next = after
+            nodes[v].back = NONE
+        }
+        v = next
+    }
+    first
+}
