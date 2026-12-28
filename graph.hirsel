@@ -94,6 +94,13 @@ fn construct(
     let radix = 1u64 << width
     let mask = radix - 1
     let half = digits * radix
+    // The digits of the sources come after those of the targets. In an undirected graph both have
+    // the same counts.
+    let sources = if both {
+        0
+    } else {
+        half
+    }
     let mut counts = list.filled(2 * half, 0u32)
     for edge in edges {
         if edge.from >= n {
@@ -109,24 +116,17 @@ fn construct(
             }
             size += 1
         }
-        let mut to = edge.to
-        let mut from = edge.from
-        let mut base = 0u64
-        while base < half {
-            counts[base + (to & mask)] += 1
+        for digit in 0 .. digits {
+            let low = digit * width
+            counts[(digit << width) | ((edge.to >> low) & mask)] += 1
             if mirrored || !both {
-                counts[half + base + (from & mask)] += 1
+                counts[sources + ((digit << width) | ((edge.from >> low) & mask))] += 1
             }
-            to >>= width
-            from >>= width
-            base += radix
         }
     }
     if both {
         for i in 0 .. half {
-            let total = counts[i] + counts[half + i]
-            counts[i] = total
-            counts[half + i] = total
+            counts[half + i] = counts[i]
         }
     }
     for digit in 0 .. 2 * digits {
@@ -143,19 +143,59 @@ fn construct(
             arcs[mirror] = Arc(ends: (edge.to << 32) | edge.from, weight: edge.weight)
         }
     }
-    let mut sorted = list.filled(size, Arc(ends: 0, weight: 0))
-    for digit in 1 .. 2 * digits {
-        let shift = if digit < digits {
-            digit * width
-        } else {
-            32 + (digit - digits) * width
-        }
-        scatter(arcs, mut sorted, mut counts, digit * radix, shift, mask)
-        let previous = take arcs
-        arcs = take sorted
-        sorted = take previous
+    // With few vertices the last pass, by the highest digit, writes the three columns of all rows
+    // from the cache. Otherwise that pass sorts too, and the columns are written in order.
+    let direct = n < 65536
+    let passes = if direct {
+        2 * digits - 1
+    } else {
+        2 * digits
     }
-    Ok(columns(n, direction, arcs, merge))
+    if passes > 1 {
+        let mut sorted = list.filled(size, Arc(ends: 0, weight: 0))
+        for digit in 1 .. passes {
+            let shift = if digit < digits {
+                digit * width
+            } else {
+                32 + (digit - digits) * width
+            }
+            scatter(arcs, mut sorted, mut counts, digit * radix, shift, mask)
+            let previous = take arcs
+            arcs = take sorted
+            sorted = take previous
+        }
+    }
+    let mut graph = Graph(
+        direction,
+        offsets: list.filled(n + 1, 0),
+        to: list.filled(size, 0),
+        weight: list.filled(size, 0),
+    )
+    let parallel = if direct {
+        scatter_columns(
+            arcs,
+            mut graph.offsets,
+            mut graph.to,
+            mut graph.weight,
+            mut counts,
+            passes * radix,
+            32 + (digits - 1) * width,
+        )
+    } else {
+        copy_columns(arcs, mut graph.offsets, mut graph.to, mut graph.weight)
+    }
+    // Rows without arcs end where the row before them does.
+    let mut end = 0u32
+    for i in 0 .. n + 1 {
+        end = order.max(end, graph.offsets[i])
+        graph.offsets[i] = end
+    }
+    if parallel && merge {
+        merge_parallel(mut graph)
+    } else if parallel {
+        order_parallel(graph.offsets, graph.to, mut graph.weight)
+    }
+    Ok(graph)
 }
 
 fn scatter(
@@ -174,41 +214,79 @@ fn scatter(
     }
 }
 
-fn columns(n: u64, direction: Direction, arcs: List[Arc], merge: bool) -> Graph {
-    let size = list.len(arcs)
-    let mut offsets = list.filled(n + 1, 0u32)
-    let mut to = list.filled(size, 0u32)
-    let mut weight = list.filled(size, 0u64)
-    let mut last = MAX
+// Both write the columns, end each row that has arcs after its last one, and return whether two
+// arcs are parallel. The first takes arcs in order of all but the highest digit of the source.
+fn scatter_columns(
+    arcs: List[Arc],
+    mut offsets: List[u32],
+    mut to: List[u32],
+    mut weight: List[u64],
+    mut counts: List[u32],
+    base: u64,
+    shift: u64,
+) -> bool noalloc {
     let mut parallel = false
-    let mut row = 0u64
-    let mut at = 0u64
+    for arc in arcs {
+        let digit = base + (arc.ends >> shift)
+        let at = counts[digit]
+        counts[digit] = at + 1
+        let row = (arc.ends >> 32) + 1
+        let target: u32 = int.truncate(arc.ends)
+        // A row that has an arc has its last one just before.
+        let before = order.max(at, 1u32) - 1
+        if to[before] == target && offsets[row] != 0 {
+            parallel = true
+        }
+        offsets[row] = at + 1
+        to[at] = target
+        weight[at] = arc.weight
+    }
+    parallel
+}
+
+fn copy_columns(
+    arcs: List[Arc],
+    mut offsets: List[u32],
+    mut to: List[u32],
+    mut weight: List[u64],
+) -> bool noalloc {
+    let mut parallel = false
+    let mut last = MAX
+    let mut at = 0u32
     for arc in arcs {
         if arc.ends == last {
-            if merge {
-                weight[at - 1] = order.min(weight[at - 1], arc.weight)
-                continue
-            }
             parallel = true
         }
         last = arc.ends
-        while row <= arc.ends >> 32 {
-            offsets[row] = int.truncate(at)
-            row += 1
-        }
         to[at] = int.truncate(arc.ends)
         weight[at] = arc.weight
         at += 1
+        offsets[(arc.ends >> 32) + 1] = at
     }
-    for v in row .. n + 1 {
-        offsets[v] = int.truncate(at)
+    parallel
+}
+
+// Keep the least weight of parallel arcs.
+fn merge_parallel(mut g: Graph) {
+    let mut at = 0u64
+    let mut start = 0u64
+    for v in 0 .. vertex_count(g) {
+        let first = at
+        let end: u64 = int.widen(g.offsets[v + 1])
+        for i in start .. end {
+            if at > first && g.to[at - 1] == g.to[i] {
+                g.weight[at - 1] = order.min(g.weight[at - 1], g.weight[i])
+            } else {
+                g.to[at] = g.to[i]
+                g.weight[at] = g.weight[i]
+                at += 1
+            }
+        }
+        start = end
+        g.offsets[v + 1] = int.narrow(at)
     }
-    list.truncate(mut to, at)
-    list.truncate(mut weight, at)
-    if parallel {
-        order_parallel(offsets, to, mut weight)
-    }
-    Graph(direction, offsets: take offsets, to: take to, weight: take weight)
+    list.truncate(mut g.to, at)
+    list.truncate(mut g.weight, at)
 }
 
 fn order_parallel(offsets: List[u32], to: List[u32], mut weight: List[u64]) {
@@ -698,73 +776,108 @@ pub fn shortest_path_bfs(g: Graph, source: u64, target: u64) -> Result[Option[Pa
 }
 
 // Vertices by bucket, which is the cost less its low bits. A vertex waits in the slot of the
-// highest base-16 digit where its bucket differs from the current one, so slots are in order of
+// highest base-128 digit where its bucket differs from the current one, so slots are in order of
 // cost, and it moves to a lower digit when the current bucket reaches its slot.
 //
 // A slot is a chain of blocks of 16 words. The first word of a block is the end of the block
 // before it, and the others are vertices. A slot is known by its end, and an end of 0 is empty.
 type Later {
     bucket: u64,
-    filled: Inline[u64, 16],
-    ends: Inline[u32, 256],
+    // A bit for each slot that is not empty.
+    filled: Inline[u64, 20],
+    // The ends of the slots of the lowest digit.
+    ends: Inline[u32, 128],
+    // Those of the digits above it, up to the highest used so far.
+    far: List[u32],
     blocks: List[u32],
     // The first block of those to use again. Each leads to the next.
     spare: u32,
 }
 
 fn wait(mut later: Later, v: u32, bucket: u64) {
-    let digit: u64 = (63 - int.widen(int.leading_zeros(bucket ^ later.bucket))) / 4
-    let place = (bucket >> (4 * digit)) & 15
-    let slot = 16 * digit + place
-    later.filled[digit] |= 1u64 << place
+    if bucket ^ later.bucket >= 128 {
+        wait_far(mut later, v, bucket)
+        return
+    }
+    let slot = bucket % 128
     let mut end = later.ends[slot]
     if end % 16 == 0 {
-        let mut block = later.spare
-        if block == LAST {
-            block = int.narrow(list.len(later.blocks))
-            list.append(mut later.blocks, [0u32; 16])
-        } else {
-            later.spare = later.blocks[block]
-        }
-        later.blocks[block] = end
-        end = block + 1
+        end = add_block(mut later, end, slot)
     }
     later.blocks[end] = v
     later.ends[slot] = end + 1
+}
+
+fn wait_far(mut later: Later, v: u32, bucket: u64) {
+    let digit: u64 = (63 - int.widen(int.leading_zeros(bucket ^ later.bucket))) / 7
+    let slot = 128 * digit + ((bucket >> (7 * digit)) & 127)
+    let far = slot - 128
+    if far >= list.len(later.far) {
+        list.fill(mut later.far, 128 * digit - list.len(later.far), 0)
+    }
+    let mut end = later.far[far]
+    if end % 16 == 0 {
+        end = add_block(mut later, end, slot)
+    }
+    later.blocks[end] = v
+    later.far[far] = end + 1
+}
+
+// The first place in a new block of a slot, after the block with this end.
+fn add_block(mut later: Later, end: u32, slot: u64) -> u32 {
+    later.filled[slot / 64] |= 1u64 << (slot % 64)
+    let mut block = later.spare
+    if block == LAST {
+        block = int.narrow(list.len(later.blocks))
+        list.append(mut later.blocks, [0u32; 16])
+    } else {
+        later.spare = later.blocks[block]
+    }
+    later.blocks[block] = end
+    block + 1
 }
 
 // Replace near with the least bucket. It may include vertices that have moved to an earlier one.
 fn advance(mut later: Later, mut near: List[u32], distance: List[u64], shift: u64) -> bool {
     list.clear(mut near)
     while list.len(near) == 0 {
-        let mut digit = 0u64
-        while later.filled[digit] == 0 {
-            digit += 1
-            if digit == 16 {
+        // The slots before the current bucket's own are empty.
+        let mut word = later.bucket % 128 / 64
+        while later.filled[word] == 0 {
+            word += 1
+            if word == 20 {
                 return false
             }
         }
-        let filled = later.filled[digit]
-        later.filled[digit] = filled & (filled - 1)
-        let place: u64 = int.widen(int.trailing_zeros(filled))
-        let low = 4 * digit
-        later.bucket = (((later.bucket >> low) & ~15u64) | place) << low
-        let slot = 16 * digit + place
-        let mut end = later.ends[slot]
-        later.ends[slot] = 0
+        let filled = later.filled[word]
+        later.filled[word] = filled & (filled - 1)
+        let slot = 64 * word + int.widen(int.trailing_zeros(filled))
+        let low = slot / 128 * 7
+        later.bucket = (((later.bucket >> low) & ~127u64) | (slot % 128)) << low
+        let mut end = 0u32
+        if low == 0 {
+            end = later.ends[slot]
+            later.ends[slot] = 0
+        } else {
+            end = later.far[slot - 128]
+            later.far[slot - 128] = 0
+        }
         while end != 0 {
             let block = (end - 1) / 16 * 16
-            for i in block + 1 .. end {
-                let v = later.blocks[i]
-                let bucket = if digit == 0 {
-                    later.bucket
-                } else {
-                    distance[v] >> shift
-                }
-                if bucket == later.bucket {
+            let start: u64 = int.widen(block + 1)
+            if low == 0 {
+                for v in list.slice(later.blocks, start, int.widen(end)) {
                     list.push(mut near, v)
-                } else if bucket > later.bucket {
-                    wait(mut later, v, bucket)
+                }
+            } else {
+                for i in start .. int.widen(end) {
+                    let v = later.blocks[i]
+                    let bucket = distance[v] >> shift
+                    if bucket == later.bucket {
+                        list.push(mut near, v)
+                    } else if bucket > later.bucket {
+                        wait(mut later, v, bucket)
+                    }
                 }
             }
             end = later.blocks[block]
@@ -862,8 +975,9 @@ fn search(
     distance[source] = 0
     let mut later = Later(
         bucket: 0,
-        filled: [0; 16],
-        ends: [0; 256],
+        filled: [0; 20],
+        ends: [0; 128],
+        far: list.new(),
         blocks: list.with_capacity(256),
         spare: LAST,
     )
@@ -879,25 +993,31 @@ fn search(
     let mut alike = 0u64
     let mut overflow = false
     let mut budget = 2 * list.len(g.to)
+    // Rows and costs that fit in the cache are not worth a prefetch.
+    let far = list.len(g.to) >= 65536
     loop {
         let bucket = later.bucket
+        let floor = bucket << shift
         let mut head = 0u64
         if ordered {
             for v in near {
-                insert(mut open, int.widen(v))
+                // Others have moved to an earlier bucket since.
+                if distance[v] == bucket {
+                    insert(mut open, int.widen(v))
+                }
             }
         }
         loop {
-            let v = if ordered {
+            let v: u32 = if ordered {
                 let Some(least) = take_least(mut open) else {
                     break
                 }
-                least
+                int.narrow(least)
             } else {
                 if head == list.len(near) {
                     break
                 }
-                if head + 8 < list.len(near) {
+                if far && head + 8 < list.len(near) {
                     let ahead = near[head + 8]
                     list.prefetch(g.offsets, int.widen(ahead))
                     list.prefetch(distance, int.widen(ahead))
@@ -906,14 +1026,15 @@ fn search(
                     list.prefetch(g.weight, soon)
                 }
                 head += 1
-                int.widen(near[head - 1])
+                near[head - 1]
             }
             let cost = distance[v]
-            if cost >> shift < bucket {
+            // Its cost has fallen since, and it settled in an earlier bucket.
+            if cost < floor {
                 continue
             }
+            let end: u64 = int.widen(g.offsets[int.widen(v) + 1])
             let start: u64 = int.widen(g.offsets[v])
-            let end: u64 = int.widen(g.offsets[v + 1])
             let to = list.slice(g.to, start, end)
             let weights = list.slice(g.weight, start, end)
             if list.len(to) > budget {
@@ -928,9 +1049,15 @@ fn search(
                 if candidate > best {
                     continue
                 }
-                if candidate < cost {
-                    overflow = true
-                    continue
+                // Only a sum past 64 bits is less than the cost, and only a weight of zero keeps it.
+                if candidate <= cost {
+                    if candidate < cost {
+                        overflow = true
+                        continue
+                    }
+                    if !ordered && (candidate < best || (best == MAX && previous[w] == unseen)) {
+                        return search(g, source, target, None)
+                    }
                 }
                 if candidate == best && (best != MAX || previous[w] != unseen) {
                     // The predecessor that settles first stays.
@@ -939,16 +1066,13 @@ fn search(
                     }
                     let old = previous[w]
                     let rival = distance[old]
-                    if rival < cost || (rival == cost && int.widen(old) <= v) {
+                    if rival < cost || (rival == cost && old <= v) {
                         continue
                     }
-                    previous[w] = int.narrow(v)
+                    previous[w] = v
                     continue
                 }
-                if weight == 0 && !ordered {
-                    return search(g, source, target, None)
-                }
-                previous[w] = int.narrow(v)
+                previous[w] = v
                 distance[w] = candidate
                 let next = candidate >> shift
                 if next == bucket {

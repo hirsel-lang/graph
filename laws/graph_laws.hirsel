@@ -138,6 +138,10 @@ fn tarjan_emits_sinks_first_and_condenses_parallel_crossings() -> Result[(), Str
         || graph.dijkstra(result.dag, 2, 0) != Ok(Some(graph.Path(cost: 1, vertices: [2, 1, 0]))) {
         return Error("wrong crossing weight")
     }
+    let fan = graph.condensation(fixture(3, Directed, [e(1, 0), e(1, 0), e(2, 0)])).dag
+    if graph.arc_count(fan) != 2 {
+        return Error("crossings from two components merged")
+    }
     Ok(())
 }
 
@@ -233,6 +237,24 @@ fn parallel_arcs_and_undirected_cycles() -> Result[(), String] {
         || graph.topological_order(g) != Ok([0, 1, 2])
         || graph.has_cycle(g) {
         return Error("parallel arcs must be preserved and discharged separately")
+    }
+    // Rows are put together in another way from 65536 vertices on.
+    let n = 70000u64
+    let wide = fixture(
+        n,
+        Directed,
+        [w(n - 1, 1, 3), w(0, 1, 9), w(n - 2, 1, 2), e(0, 2), e(0, 1), e(0, 1)],
+    )
+    let rows: List[
+        (u64, List[u32], List[u64]),
+    ] = [(0, [1, 1, 1, 2], [1, 1, 9, 1]), (1, [], []), (n - 2, [1], [2]), (n - 1, [1], [3])]
+    for (v, to, weight) in rows {
+        let Ok(row) = graph.neighbors(wide, v) else {
+            return Error("row \(v) refused")
+        }
+        if row.to != to || row.weight != weight {
+            return Error("wrong row \(v) among many vertices")
+        }
     }
     Ok(())
 }
@@ -510,10 +532,10 @@ fn roll(mut seed: u64, sides: u64) -> u64 {
 @test
 fn small_graphs_match_a_textbook_dijkstra() -> Result[(), String] {
     let mut seed = 27u64
-    for round in 0u64 .. 30000 {
+    for round in 0u64 .. 34000 {
         let n = 2 + roll(mut seed, 7)
         let both = roll(mut seed, 2) == 0
-        let kinds = roll(mut seed, 7)
+        let kinds = roll(mut seed, 8)
         let mut edges: List[graph.Edge] = list.new()
         let mut arcs: List[graph.Edge] = list.new()
         for _ in 0 .. 1 + roll(mut seed, 3 * n) {
@@ -530,7 +552,8 @@ fn small_graphs_match_a_textbook_dijkstra() -> Result[(), String] {
                 2 => 1 + roll(mut seed, 1000),
                 3 => 1u64 << roll(mut seed, 64),
                 4 => (1u64 << 63) - roll(mut seed, 2),
-                _ => MAX - roll(mut seed, 3),
+                5 => MAX - roll(mut seed, 3),
+                _ => MAX * order.min(roll(mut seed, 4), 1),
             }
             list.push(mut edges, w(from, to, weight))
             list.push(mut arcs, w(from, to, weight))

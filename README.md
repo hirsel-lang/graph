@@ -73,9 +73,9 @@ errors, even if the limits allow them. Bad endpoints and query indices return
 `InvalidVertex(id)`.
 
 A graph takes 4 bytes per vertex and 12 bytes per stored arc. The build is a
-radix sort in linear time, with two 16-byte records per arc as scratch space.
-All other operations except closure use linear scratch space per vertex, and
-Dijkstra also queues 4 bytes per successful relaxation.
+radix sort in linear time, with up to two 16-byte records per arc as scratch
+space. All other operations except closure use linear scratch space per vertex,
+and Dijkstra also queues 4 bytes per successful relaxation.
 
 `shortest_path_bfs` and `reachable` search an undirected graph from both ends,
 and a directed graph from the source, because no reverse arcs are stored.
