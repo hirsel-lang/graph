@@ -356,49 +356,62 @@ fn id_set(n: u64) -> IdSet {
 }
 
 fn insert(mut set: IdSet, id: u64) noalloc {
-    let mut word = set.leaves + id / 64
-    let mut bit = id % 64
+    let word = set.leaves + id / 64
     if word < set.first {
         set.first = word
     }
-    loop {
-        let old = set.words[word]
-        set.words[word] = old | (1u64 << bit)
-        if old != 0 || word == 0 {
+    let old = set.words[word]
+    set.words[word] = old | (1u64 << (id % 64))
+    if old == 0 {
+        fill_above(mut set.words, word)
+    }
+}
+
+// Mark a word that is no longer empty in the levels above it.
+fn fill_above(mut words: List[u64], from: u64) noalloc {
+    let mut word = from
+    while word > 0 {
+        let bit = (word - 1) % 64
+        word = (word - 1) / 64
+        let old = words[word]
+        words[word] = old | (1u64 << bit)
+        if old != 0 {
             return
         }
-        bit = (word - 1) % 64
-        word = (word - 1) / 64
     }
 }
 
 fn take_least(mut set: IdSet) -> Option[u64] noalloc {
-    let mut word = set.first
+    let word = set.first
     if word == MAX {
         return None
     }
     let bits = set.words[word]
-    let least = ((word - set.leaves) << 6) + int.widen(int.trailing_zeros(bits))
-    let mut left = bits & (bits - 1)
+    let left = bits & (bits - 1)
     set.words[word] = left
-    if left != 0 {
-        return Some(least)
-    }
-    while left == 0 && word > 0 {
-        word = (word - 1) / 64
-        let above = set.words[word]
-        left = above & (above - 1)
-        set.words[word] = left
-    }
     if left == 0 {
-        set.first = MAX
-        return Some(least)
+        set.first = clear_above(mut set.words, word, set.leaves)
     }
-    while word < set.leaves {
-        word = (word << 6) + 1 + int.widen(int.trailing_zeros(set.words[word]))
+    Some(((word - set.leaves) << 6) + int.widen(int.trailing_zeros(bits)))
+}
+
+// Unmark a word that is now empty in the levels above it, then find the least leaf that is not.
+fn clear_above(mut words: List[u64], from: u64, leaves: u64) -> u64 noalloc {
+    let mut word = from
+    let mut left = 0u64
+    while left == 0 {
+        if word == 0 {
+            return MAX
+        }
+        word = (word - 1) / 64
+        let above = words[word]
+        left = above & (above - 1)
+        words[word] = left
     }
-    set.first = word
-    Some(least)
+    while word < leaves {
+        word = (word << 6) + 1 + int.widen(int.trailing_zeros(words[word]))
+    }
+    word
 }
 
 pub fn topological_order(g: Graph) -> Result[List[u64], GraphError] {
