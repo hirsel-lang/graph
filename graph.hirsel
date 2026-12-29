@@ -560,48 +560,77 @@ pub fn condensation(g: Graph) -> Condensation {
     Condensation(components: take components, dag: take dag)
 }
 
-// Rem's union-find. A parent never exceeds its child, so each root is the least member of its set.
+// Rem's algorithm splices the higher parent into the other chain.
+// The returned vertex represents the joined set for the rest of the row.
+fn join_parents(mut parent: List[u64], x: u64, y: u64) -> u64 noalloc {
+    let mut a = x
+    let mut b = y
+    let mut left = parent[a]
+    let mut right = parent[b]
+    while left != right {
+        if left > right {
+            parent[a] = right
+            if left == a {
+                return right
+            }
+            a = left
+            left = parent[a]
+        } else {
+            parent[b] = left
+            if right == b {
+                return left
+            }
+            b = right
+            right = parent[b]
+        }
+    }
+    left
+}
+
 /// Weak components, numbered by least member.
 pub fn connected_components(g: Graph) -> Components {
     let n = vertex_count(g)
-    let mut parent: List[u32] = list.with_capacity(n)
-    let top: u32 = int.narrow(n)
-    for v in 0 .. top {
-        list.push(mut parent, v)
-    }
-    for v in 0 .. top {
-        for i in g.offsets[v] .. g.offsets[int.widen(v) + 1] {
-            let w = g.to[i]
-            if g.direction == Undirected && w > v {
-                break
-            }
-            let mut a = v
-            let mut b = w
-            while parent[a] != parent[b] {
-                if parent[a] < parent[b] {
-                    let other = a
-                    a = b
-                    b = other
-                }
-                let above = parent[a]
-                parent[a] = parent[b]
-                if above == a {
+    let mut ids: List[u64] = list.filled(n, 0u64)
+    if g.direction == Undirected {
+        // Each edge is seen at its higher endpoint. No earlier row touched v,
+        // so the first lower neighbor supplies its parent without a union.
+        for v in 0 .. n {
+            let mut p = v
+            for i in g.offsets[v] .. g.offsets[v + 1] {
+                let w: u64 = int.widen(g.to[i])
+                if w >= v {
                     break
                 }
-                a = above
+                let other = ids[w]
+                if other != p {
+                    p = if p == v {
+                        other
+                    } else {
+                        join_parents(mut ids, p, w)
+                    }
+                }
+            }
+            ids[v] = p
+        }
+    } else {
+        for v in 0 .. n {
+            ids[v] = v
+        }
+        for v in 0 .. n {
+            for i in g.offsets[v] .. g.offsets[v + 1] {
+                let _ = join_parents(mut ids, v, int.widen(g.to[i]))
             }
         }
     }
-    let mut ids: List[u64] = list.with_capacity(n)
+    // Every non-root points back to an already numbered vertex.
     let mut count = 0u64
     for v in 0 .. n {
-        let above: u64 = int.widen(parent[v])
-        if above == v {
-            list.push(mut ids, count)
+        let p = ids[v]
+        if p == v {
+            ids[v] = count
             count += 1
         } else {
-            let id = ids[above]
-            list.push(mut ids, id)
+            ids[v] = ids[p]
         }
     }
     Components(count, of: take ids)

@@ -145,8 +145,35 @@ fn tarjan_emits_sinks_first_and_condenses_parallel_crossings() -> Result[(), Str
     Ok(())
 }
 
+fn check_weak_components(n: u64, edges: List[graph.Edge]) {
+    let mut ids = list.filled(n, MAX)
+    let mut count = 0u64
+    for source in 0 .. n {
+        if ids[source] != MAX {
+            continue
+        }
+        let hops = relaxed(n, true, edges, source, true)
+        for target in 0 .. n {
+            if hops[target] != MAX {
+                ids[target] = count
+            }
+        }
+        count += 1
+    }
+    let expected = graph.Components(count, of: take ids)
+    assert(graph.connected_components(fixture(n, Directed, edges)) == expected)
+    assert(graph.connected_components(fixture(n, Undirected, edges)) == expected)
+}
+
 @test
 fn weak_components_include_isolated_vertices_and_reverse_arcs() -> Result[(), String] {
+    check_weak_components(0, [])
+    check_weak_components(256, kronecker(8, 3, 27))
+    let mut seed = 27u64
+    for _ in 0u64 .. 1024 {
+        let small = small_graph(mut seed)
+        check_weak_components(small.n, small.edges)
+    }
     let mut edges = triples()
     let isolated = graph.connected_components(fixture(11, Directed, edges))
     if isolated != graph.Components(count: 3, of: [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2]) {
