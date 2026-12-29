@@ -264,3 +264,148 @@ fn grid_routes_match_a_textbook_dijkstra() -> Result[(), String] {
     }
     Ok(())
 }
+
+fn manhattan_estimates(width: u64, n: u64, target: u64) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    if width == 0 {
+        return list.filled(n, 0u64)
+    }
+    let w = if width == 1 {
+        MAX
+    } else {
+        width
+    }
+    let tr = target / w
+    let tc = target % w
+    for v in 0 .. n {
+        let r = v / w
+        let c = v % w
+        let dr = if r > tr {
+            r - tr
+        } else {
+            tr - r
+        }
+        let dc = if c > tc {
+            c - tc
+        } else {
+            tc - c
+        }
+        list.push(mut out, dr + dc)
+    }
+    take out
+}
+
+@test
+fn astar_fast_paths_and_fallbacks_match_textbook() -> Result[(), String] {
+    // 1. All Manhattan width classes (0, 1, pow2, non-pow2, == n, > n) + exact tie-breaking
+    //    and inconsistent shortcut fallback + unreachable target.
+    let n = 48u64
+    let mut seed = 1337u64
+    let mut scratch = graph.astar_scratch(n)
+    for width in [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 7u64, 8u64, 16u64, 48u64, 64u64] {
+        let mut edges: List[graph.Edge] = list.new()
+        let w_eff = if width == 0 || width >= n {
+            1u64
+        } else {
+            width
+        }
+        // Build grid-like edges with unit and varied weights so both tie-heavy near heaps
+        // (size 0, 1, 2..4, > 8) and multi-level buckets are exercised.
+        for v in 0 .. n - 2 {
+            if v + 1 < n - 2 && (w_eff == 1 || (v + 1) % w_eff != 0) {
+                let wt = 1 + roll(mut seed, 3)
+                list.push(mut edges, w(v, v + 1, wt))
+                list.push(mut edges, w(v + 1, v, wt))
+            }
+            if w_eff > 1 && v + w_eff < n - 2 {
+                let wt = 1 + roll(mut seed, 3)
+                list.push(mut edges, w(v, v + w_eff, wt))
+                list.push(mut edges, w(v + w_eff, v, wt))
+            }
+        }
+        // Vertex n - 1 is unreachable; n - 2 has a zero-weight shortcut to trigger inconsistent
+        // Manhattan fallback when targeting n - 3.
+        list.push(mut edges, w(0, n - 2, 1))
+        list.push(mut edges, w(n - 2, n - 3, 0))
+        let g = fixture(n, Directed, edges)
+        for target in [0u64, 17u64, n - 3, n - 1] {
+            let est = manhattan_estimates(width, n, target)
+            let expected = guided(n, edges, 0, target, est)
+            let Ok(found) = graph.astar(g, 0, target, Manhattan(width), mut scratch) else {
+                return Error("width \(width) target \(target): unexpected error")
+            }
+            match (found, expected) {
+                (Some(cost), Some(exp)) => {
+                    let path = clone(graph.astar_path(scratch))
+                    if cost != exp.cost || path != exp.vertices {
+                        return Error("width \(width) target \(target): cost/path mismatch")
+                    }
+                },
+                (None, None) => {
+                    assert(list.len(graph.astar_path(scratch)) == 0)
+                },
+                _ => return Error("width \(width) target \(target): presence mismatch"),
+            }
+        }
+    }
+
+    // 2. Large-weight road-like graph exercising filled[0] empty -> filled[1] singleton fast path,
+    //    filled[1] multi-vertex NeedPull, word >= 2 NeedPull, and wide tied near heap (size >= 20).
+    let m = 40u64
+    let mut road_edges: List[graph.Edge] = list.new()
+    // Star of 24 tied vertices all landing on f = 500 to stress 4-ary heap sink (depth >= 2).
+    for v in 1u64 .. 25 {
+        list.push(mut road_edges, w(0, v, 500 - v * 10))
+        list.push(mut road_edges, w(v, 25, v * 10))
+    }
+    // Singleton word=1 jumps (stride 75, 140, 220) and word=2 jump (stride 5000).
+    list.push(mut road_edges, w(25, 26, 75))
+    list.push(mut road_edges, w(26, 27, 140))
+    list.push(mut road_edges, w(27, 28, 220))
+    list.push(mut road_edges, w(28, 29, 5000))
+    // Multi-vertex word=1 bucket (both 30 and 31 land in slot 64 | ((5935+80)>>6)).
+    list.push(mut road_edges, w(29, 30, 80))
+    list.push(mut road_edges, w(29, 31, 90))
+    list.push(mut road_edges, w(30, 32, 15))
+    list.push(mut road_edges, w(31, 32, 5))
+    // Decrease-key across buckets (leave from word=1 and word=0).
+    list.push(mut road_edges, w(0, 32, 6500))
+    list.push(mut road_edges, w(32, 39, 11))
+    let mut road_est = list.filled(m, 0u64)
+    for v in 1u64 .. 25 {
+        road_est[v] = v * 10
+    }
+    let road_g = fixture(m, Directed, road_edges)
+    let mut road_scratch = graph.astar_scratch(m)
+    let road_exp = guided(m, road_edges, 0, 39, road_est)
+    let Ok(road_got) = guided_path(road_g, 0, 39, road_est, mut road_scratch) else {
+        return Error("road search error")
+    }
+    assert(road_got == road_exp)
+
+    // 3. Overflow, NEAR_BOUND (>= 2^32) fallback at source & neighbor, and key == MAX clamping.
+    let ov_edges: List[graph.Edge] = [w(0, 1, MAX - 10), w(1, 2, 20), w(0, 3, 5), w(3, 4, 5)]
+    let ov_g = fixture(5, Directed, ov_edges)
+    let mut ov_scratch = graph.astar_scratch(5)
+    let zero_est: List[u64] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    assert(graph.astar(ov_g, 0, 2, Manhattan(2), mut ov_scratch) == Error(graph.DistanceOverflow))
+    assert(
+        graph.astar(ov_g, 0, 2, Table(list.slice(zero_est, 0, 5)), mut ov_scratch)
+            == Error(graph.DistanceOverflow),
+    )
+    let big_est: List[u64] = [0x1_0000_0005u64, 0u64, 0u64, 0x1_0000_0000u64, 0u64]
+    assert(
+        guided_path(ov_g, 0, 4, big_est, mut ov_scratch) == Ok(guided(5, ov_edges, 0, 4, big_est)),
+    )
+    let neighbor_big: List[u64] = [0u64, 0u64, 0u64, 0x1_0000_0000u64, 0u64]
+    assert(
+        guided_path(ov_g, 0, 4, neighbor_big, mut ov_scratch)
+            == Ok(guided(5, ov_edges, 0, 4, neighbor_big)),
+    )
+    let clamp_est: List[u64] = [0u64, 0u64, 0u64, MAX - 2, 0u64]
+    assert(
+        guided_path(ov_g, 0, 4, clamp_est, mut ov_scratch)
+            == Ok(guided(5, ov_edges, 0, 4, clamp_est)),
+    )
+    Ok(())
+}

@@ -722,3 +722,95 @@ fn full_buckets_match_a_textbook_dijkstra() -> Result[(), String] {
     }
     Ok(())
 }
+
+@test
+fn multi_digit_and_direct_builds_match_exact_csr() -> Result[(), String] {
+    let unlimited = graph.Limits(max_vertices: MAX, max_arcs: MAX)
+    // Exercise digits == 1 (n = 37), digits == 2 direct (n = 2100), and digits == 2 non-direct
+    // passes == 4 unrolled scatter + single-pass copy_columns (n = 65540), both Directed and
+    // Undirected, including leading/middle/trailing empty rows, self-loops, and parallel arcs.
+    for n in [37u64, 2100u64, 65540u64] {
+        let hi = n - 7
+        let mid = n / 2
+        let lo = 5u64
+        let raw_edges: List[
+            graph.Edge,
+        ] = [
+            w(hi, lo, 9),
+            w(lo, hi, 30),
+            w(lo, hi, 10),
+            w(lo, hi, 20),
+            w(mid, mid, 4),
+            w(mid, mid, 2),
+            w(mid, lo, 7),
+            w(lo, mid, 11),
+            w(hi, mid, 1),
+        ]
+        for direction in [graph.Directed, graph.Undirected] {
+            let Ok(g) = graph.build(n, direction, clone(raw_edges), unlimited) else {
+                return Error("build failed for n=\(n)")
+            }
+            assert(graph.vertex_count(g) == n)
+            // Expected directed arcs
+            let mut expected: List[(u64, u64, u64)] = list.new()
+            for e in raw_edges {
+                list.push(mut expected, (e.from, e.to, e.weight))
+                if direction == graph.Undirected && e.from != e.to {
+                    list.push(mut expected, (e.to, e.from, e.weight))
+                }
+            }
+            list.sort_ordered(mut expected)
+            assert(graph.arc_count(g) == list.len(expected))
+            // Verify every vertex's neighbor slice (including empty leading, middle, trailing rows)
+            let mut cursor = 0u64
+            let total = list.len(expected)
+            for v in 0 .. n {
+                let Ok(nb) = graph.neighbors(g, v) else {
+                    return Error("neighbors(\(v)) failed")
+                }
+                let mut count = 0u64
+                while cursor + count < total {
+                    let (ef, _, _) = expected[cursor + count]
+                    if ef != v {
+                        break
+                    }
+                    count += 1
+                }
+                if list.len(nb.to) != count || list.len(nb.weight) != count {
+                    return Error("n=\(n) v=\(v): degree \(list.len(nb.to)) != \(count)")
+                }
+                for j in 0 .. count {
+                    let (_, exp_to, exp_w) = expected[cursor + j]
+                    if int.widen(nb.to[j]) != exp_to || nb.weight[j] != exp_w {
+                        return Error("n=\(n) v=\(v) j=\(j): arc mismatch")
+                    }
+                }
+                cursor += count
+            }
+        }
+        // Refusal checks on digits == 1 and digits == 2 paths
+        let bad_from: List[graph.Edge] = [w(n, 0, 1)]
+        let Error(e1) = graph.build(n, graph.Directed, bad_from, unlimited) else {
+            return Error("n=\(n): expected InvalidVertex(from)")
+        }
+        assert(e1 == graph.InvalidVertex(n))
+        let bad_to: List[graph.Edge] = [w(0, n, 1)]
+        let Error(e2) = graph.build(n, graph.Directed, bad_to, unlimited) else {
+            return Error("n=\(n): expected InvalidVertex(to)")
+        }
+        assert(e2 == graph.InvalidVertex(n))
+        let mirror_edge: List[graph.Edge] = [w(0, n - 1, 1)]
+        let Error(
+            e3,
+        ) = graph.build(
+            n,
+            graph.Undirected,
+            mirror_edge,
+            graph.Limits(max_vertices: n, max_arcs: 1),
+        ) else {
+            return Error("n=\(n): expected ArcLimit")
+        }
+        assert(e3 == graph.ArcLimit)
+    }
+    Ok(())
+}

@@ -68,7 +68,7 @@ fn prefix_sums(mut counts: List[u32], start: u64, end: u64) noalloc {
     for i in start .. end {
         let count = counts[i]
         counts[i] = sum
-        sum += count
+        sum = int.wrapping_add(sum, count)
     }
 }
 
@@ -85,7 +85,8 @@ fn construct(
         return Error(VertexLimit)
     }
     let most = order.min(limits.max_arcs, MAX32)
-    let mut size = list.len(edges)
+    let n_edges = list.len(edges)
+    let mut size = n_edges
     if size > most {
         return Error(ArcLimit)
     }
@@ -104,25 +105,123 @@ fn construct(
         half
     }
     let mut counts = list.filled(2 * half, 0u32)
-    for edge in edges {
-        if edge.from >= n {
-            return Error(InvalidVertex(edge.from))
-        }
-        if edge.to >= n {
-            return Error(InvalidVertex(edge.to))
-        }
-        let mirrored = both && edge.from != edge.to
-        if mirrored {
-            if size == most {
-                return Error(ArcLimit)
+    if digits == 1
+        && mask < list.len(counts)
+        && int.wrapping_add(sources, mask) < list.len(counts) {
+        if both {
+            for i in 0 .. n_edges {
+                let from = edges[i].from
+                if from >= n {
+                    return Error(InvalidVertex(from))
+                }
+                let to = edges[i].to
+                if to >= n {
+                    return Error(InvalidVertex(to))
+                }
+                let t0 = to & mask
+                counts[t0] = int.wrapping_add(counts[t0], 1)
+                if from != to {
+                    if size == most {
+                        return Error(ArcLimit)
+                    }
+                    size = int.wrapping_add(size, 1)
+                    let f0 = from & mask
+                    counts[f0] = int.wrapping_add(counts[f0], 1)
+                }
             }
-            size += 1
+        } else {
+            for i in 0 .. n_edges {
+                let from = edges[i].from
+                if from >= n {
+                    return Error(InvalidVertex(from))
+                }
+                let to = edges[i].to
+                if to >= n {
+                    return Error(InvalidVertex(to))
+                }
+                let t0 = to & mask
+                let f0 = int.wrapping_add(sources, from & mask)
+                counts[t0] = int.wrapping_add(counts[t0], 1)
+                counts[f0] = int.wrapping_add(counts[f0], 1)
+            }
         }
-        for digit in 0 .. digits {
-            let low = digit * width
-            counts[(digit << width) | ((edge.to >> low) & mask)] += 1
-            if mirrored || !both {
-                counts[sources + ((digit << width) | ((edge.from >> low) & mask))] += 1
+    } else if digits == 2
+        && int.wrapping_add(sources, int.wrapping_add(radix, mask)) < list.len(counts)
+        && int.wrapping_add(radix, mask) < list.len(counts) {
+        let shift1 = width & 63
+        if both {
+            for i in 0 .. n_edges {
+                let from = edges[i].from
+                if from >= n {
+                    return Error(InvalidVertex(from))
+                }
+                let to = edges[i].to
+                if to >= n {
+                    return Error(InvalidVertex(to))
+                }
+                let t0 = to & mask
+                let t1 = radix + ((to >> shift1) & mask)
+                counts[t0] = int.wrapping_add(counts[t0], 1)
+                counts[t1] = int.wrapping_add(counts[t1], 1)
+                if from != to {
+                    if size == most {
+                        return Error(ArcLimit)
+                    }
+                    size = int.wrapping_add(size, 1)
+                    let f0 = from & mask
+                    let f1 = radix + ((from >> shift1) & mask)
+                    counts[f0] = int.wrapping_add(counts[f0], 1)
+                    counts[f1] = int.wrapping_add(counts[f1], 1)
+                }
+            }
+        } else {
+            let s0 = sources
+            let s1 = sources + radix
+            for i in 0 .. n_edges {
+                let from = edges[i].from
+                if from >= n {
+                    return Error(InvalidVertex(from))
+                }
+                let to = edges[i].to
+                if to >= n {
+                    return Error(InvalidVertex(to))
+                }
+                let t0 = to & mask
+                let t1 = radix + ((to >> shift1) & mask)
+                let f0 = s0 + (from & mask)
+                let f1 = s1 + ((from >> shift1) & mask)
+                counts[t0] = int.wrapping_add(counts[t0], 1)
+                counts[t1] = int.wrapping_add(counts[t1], 1)
+                counts[f0] = int.wrapping_add(counts[f0], 1)
+                counts[f1] = int.wrapping_add(counts[f1], 1)
+            }
+        }
+    } else {
+        for i in 0 .. n_edges {
+            let from = edges[i].from
+            if from >= n {
+                return Error(InvalidVertex(from))
+            }
+            let to = edges[i].to
+            if to >= n {
+                return Error(InvalidVertex(to))
+            }
+            let mirrored = both && from != to
+            if mirrored {
+                if size == most {
+                    return Error(ArcLimit)
+                }
+                size = int.wrapping_add(size, 1)
+            }
+            for digit in 0 .. digits {
+                let low = int.wrapping_mul(digit, width) & 63
+                let base_d = digit << (width & 63)
+                let t_idx = base_d | ((to >> low) & mask)
+                counts[t_idx] = int.wrapping_add(counts[t_idx], 1)
+                if mirrored || !both {
+                    let f_idx = int.wrapping_add(sources, base_d | ((from >> low) & mask))
+                    counts[f_idx] = int.wrapping_add(counts[f_idx], 1)
+                }
             }
         }
     }
@@ -135,14 +234,37 @@ fn construct(
         prefix_sums(mut counts, digit * radix, (digit + 1) * radix)
     }
     let mut arcs = list.filled(size, Arc(ends: 0, weight: 0))
-    for edge in edges {
-        let at = counts[edge.to & mask]
-        counts[edge.to & mask] = at + 1
-        arcs[at] = Arc(ends: (edge.from << 32) | edge.to, weight: edge.weight)
-        if both && edge.from != edge.to {
-            let mirror = counts[edge.from & mask]
-            counts[edge.from & mask] = mirror + 1
-            arcs[mirror] = Arc(ends: (edge.to << 32) | edge.from, weight: edge.weight)
+    let mut bucket = list.filled(radix, 0u32)
+    list.copy_from_slice(mut bucket, 0, list.slice(counts, 0, radix))
+    if mask < list.len(bucket) {
+        if both {
+            for i in 0 .. n_edges {
+                let from = edges[i].from
+                let to = edges[i].to
+                let weight = edges[i].weight
+                let b0 = to & mask
+                let at = bucket[b0]
+                bucket[b0] = int.wrapping_add(at, 1)
+                arcs[at].ends = (from << 32) | to
+                arcs[at].weight = weight
+                if from != to {
+                    let b1 = from & mask
+                    let mirror = bucket[b1]
+                    bucket[b1] = int.wrapping_add(mirror, 1)
+                    arcs[mirror].ends = (to << 32) | from
+                    arcs[mirror].weight = weight
+                }
+            }
+        } else {
+            for i in 0 .. n_edges {
+                let from = edges[i].from
+                let to = edges[i].to
+                let b0 = to & mask
+                let at = bucket[b0]
+                bucket[b0] = int.wrapping_add(at, 1)
+                arcs[at].ends = (from << 32) | to
+                arcs[at].weight = edges[i].weight
+            }
         }
     }
     // With few vertices the last pass, by the highest digit, writes the three columns of all rows
@@ -153,7 +275,16 @@ fn construct(
     } else {
         2 * digits
     }
-    if passes > 1 {
+    if passes == 4 && digits == 2 {
+        let mut sorted = list.filled(size, Arc(ends: 0, weight: 0))
+        list.copy_from_slice(mut bucket, 0, list.slice(counts, radix, 2 * radix))
+        scatter(arcs, mut sorted, mut bucket, width, mask)
+        list.copy_from_slice(mut bucket, 0, list.slice(counts, 2 * radix, 3 * radix))
+        scatter(sorted, mut arcs, mut bucket, 32, mask)
+        list.copy_from_slice(mut bucket, 0, list.slice(counts, 3 * radix, 4 * radix))
+        scatter(arcs, mut sorted, mut bucket, 32 + width, mask)
+        arcs = take sorted
+    } else if passes > 1 {
         let mut sorted = list.filled(size, Arc(ends: 0, weight: 0))
         for digit in 1 .. passes {
             let shift = if digit < digits {
@@ -161,7 +292,9 @@ fn construct(
             } else {
                 32 + (digit - digits) * width
             }
-            scatter(arcs, mut sorted, mut counts, digit * radix, shift, mask)
+            let start = digit * radix
+            list.copy_from_slice(mut bucket, 0, list.slice(counts, start, start + radix))
+            scatter(arcs, mut sorted, mut bucket, shift, mask)
             let previous = take arcs
             arcs = take sorted
             sorted = take previous
@@ -174,23 +307,25 @@ fn construct(
         weight: list.filled(size, 0),
     )
     let parallel = if direct {
-        scatter_columns(
+        let start = passes * radix
+        list.copy_from_slice(mut bucket, 0, list.slice(counts, start, start + radix))
+        let has_parallel = scatter_columns(
             arcs,
             mut graph.offsets,
             mut graph.to,
             mut graph.weight,
-            mut counts,
-            passes * radix,
+            mut bucket,
             32 + (digits - 1) * width,
         )
+        // Rows without arcs end where the row before them does.
+        let mut end = 0u32
+        for i in 0 .. n + 1 {
+            end = order.max(end, graph.offsets[i])
+            graph.offsets[i] = end
+        }
+        has_parallel
     } else {
         copy_columns(arcs, mut graph.offsets, mut graph.to, mut graph.weight)
-    }
-    // Rows without arcs end where the row before them does.
-    let mut end = 0u32
-    for i in 0 .. n + 1 {
-        end = order.max(end, graph.offsets[i])
-        graph.offsets[i] = end
     }
     if parallel && merge {
         merge_parallel(mut graph)
@@ -203,16 +338,23 @@ fn construct(
 fn scatter(
     arcs: List[Arc],
     mut sorted: List[Arc],
-    mut counts: List[u32],
-    base: u64,
+    mut bucket: List[u32],
     shift: u64,
     mask: u64,
 ) noalloc {
-    for arc in arcs {
-        let digit = base + ((arc.ends >> shift) & mask)
-        let at = counts[digit]
-        counts[digit] = at + 1
-        sorted[at] = arc
+    if mask >= list.len(bucket) {
+        return
+    }
+    let shift_m = shift & 63
+    let n = list.len(arcs)
+    for i in 0 .. n {
+        let ends = arcs[i].ends
+        let weight = arcs[i].weight
+        let digit = (ends >> shift_m) & mask
+        let at = bucket[digit]
+        bucket[digit] = int.wrapping_add(at, 1)
+        sorted[at].ends = ends
+        sorted[at].weight = weight
     }
 }
 
@@ -223,25 +365,28 @@ fn scatter_columns(
     mut offsets: List[u32],
     mut to: List[u32],
     mut weight: List[u64],
-    mut counts: List[u32],
-    base: u64,
+    mut bucket: List[u32],
     shift: u64,
 ) -> bool noalloc {
+    let shift_m = shift & 63
     let mut parallel = false
-    for arc in arcs {
-        let digit = base + (arc.ends >> shift)
-        let at = counts[digit]
-        counts[digit] = at + 1
-        let row = (arc.ends >> 32) + 1
-        let target: u32 = int.truncate(arc.ends)
+    let n = list.len(arcs)
+    for i in 0 .. n {
+        let ends = arcs[i].ends
+        let digit = ends >> shift_m
+        let at = bucket[digit]
+        let next_at = int.wrapping_add(at, 1)
+        bucket[digit] = next_at
+        let row = int.wrapping_add(ends >> 32, 1)
+        let target: u32 = int.truncate(ends)
         // A row that has an arc has its last one just before.
         let before = order.max(at, 1u32) - 1
         if to[before] == target && offsets[row] != 0 {
             parallel = true
         }
-        offsets[row] = at + 1
+        offsets[row] = next_at
         to[at] = target
-        weight[at] = arc.weight
+        weight[at] = arcs[i].weight
     }
     parallel
 }
@@ -254,16 +399,32 @@ fn copy_columns(
 ) -> bool noalloc {
     let mut parallel = false
     let mut last = MAX
-    let mut at = 0u32
-    for arc in arcs {
-        if arc.ends == last {
+    let mut row = 0u64
+    let m = list.len(arcs)
+    let limit = order.min(m, order.min(list.len(to), list.len(weight)))
+    let n_off = list.len(offsets)
+    for i in 0 .. limit {
+        let ends = arcs[i].ends
+        let src = ends >> 32
+        if src >= row {
+            let pos: u32 = int.truncate(i)
+            let stop = order.min(int.wrapping_add(src, 1), n_off)
+            while row < stop {
+                offsets[row] = pos
+                row = int.wrapping_add(row, 1)
+            }
+        }
+        if ends == last {
             parallel = true
         }
-        last = arc.ends
-        to[at] = int.truncate(arc.ends)
-        weight[at] = arc.weight
-        at += 1
-        offsets[(arc.ends >> 32) + 1] = at
+        last = ends
+        to[i] = int.truncate(ends)
+        weight[i] = arcs[i].weight
+    }
+    let end: u32 = int.truncate(limit)
+    while row < n_off {
+        offsets[row] = end
+        row = int.wrapping_add(row, 1)
     }
     parallel
 }

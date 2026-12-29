@@ -63,25 +63,13 @@ fn grid(by: Estimate, target: u64) -> Grid noalloc {
     Grid(inverse: MAX / width + 1, width, row: target / width, column: target % width)
 }
 
-fn estimate(by: Grid, table: List[u64], v: u32) -> u64 noalloc {
-    if by.inverse != 0 {
-        steps(by, int.widen(v))
-    } else if int.widen(v) < list.len(table) {
-        table[v]
-    } else {
-        0
-    }
-}
-
-fn steps(by: Grid, v: u64) -> u64 noalloc {
-    let (row, _) = int.mul_wide(by.inverse, v)
-    let column = int.wrapping_sub(v, int.wrapping_mul(row, by.width))
-    int.wrapping_add(apart(row, by.row), apart(column, by.column))
-}
-
 fn apart(a: u64, b: u64) -> u64 noalloc {
     int.wrapping_sub(order.max(a, b), order.min(a, b))
 }
+
+type FastResult = Found(u64) | Missing | Fallback
+
+const NEAR_BOUND: u64 = 0x1_0000_0000
 
 /// The cost of a cheapest path, whose vertices `astar_path` then returns.
 ///
@@ -100,17 +88,122 @@ pub fn astar(
 ) -> Result[Option[u64], GraphError] noalloc {
     s.length = 0
     validate(g, source, target)?
-    if list.len(s.nodes) < vertex_count(g) {
+    let n = vertex_count(g)
+    if list.len(s.nodes) < n {
         return Error(ScratchTooSmall)
     }
     levels.next_round(mut s.nodes, mut s.round)
-    let mut overflow = false
-    let table = match by {
-        Table(rest) => list.slice(rest, 0, list.len(rest)),
-        Manhattan(_) => list.slice(g.weight, 0, 0),
-    }
     let to: u32 = int.truncate(target)
-    if let Some(cost) = guided(g, source, to, grid(by, target), table, mut s, mut overflow) {
+    let fast = match by {
+        Table(rest) => {
+            let table = list.slice(rest, 0, list.len(rest))
+            let rest0 = if source < list.len(table) {
+                table[source]
+            } else {
+                0
+            }
+            if rest0 < NEAR_BOUND {
+                init_guided_fast(mut s.later, mut s.nodes, source, rest0, s.round)
+                guided_table_fast(g, to, table, s.round, mut s.nodes, mut s.later, mut s.near)
+            } else {
+                Fallback
+            }
+        },
+        Manhattan(given) => {
+            if given == 0 {
+                init_guided_fast(mut s.later, mut s.nodes, source, 0, s.round)
+                guided_table_fast(
+                    g,
+                    to,
+                    list.slice(g.weight, 0, 0),
+                    s.round,
+                    mut s.nodes,
+                    mut s.later,
+                    mut s.near,
+                )
+            } else if n < 0x8000_0000 {
+                if given == 1 || given >= n {
+                    let rest0 = apart(source, target)
+                    init_guided_fast(mut s.later, mut s.nodes, source, rest0, s.round)
+                    guided_line_fast(g, to, s.round, mut s.nodes, mut s.later, mut s.near)
+                } else if (given & (given - 1)) == 0 {
+                    let shift_w: u64 = int.widen(int.trailing_zeros(given))
+                    let mask_w = given - 1
+                    let trow = target >> shift_w
+                    let tcol = target & mask_w
+                    let rest0 = int.wrapping_add(
+                        apart(source >> shift_w, trow),
+                        apart(source & mask_w, tcol),
+                    )
+                    init_guided_fast(mut s.later, mut s.nodes, source, rest0, s.round)
+                    guided_pow2_fast(
+                        g,
+                        to,
+                        shift_w,
+                        mask_w,
+                        trow,
+                        tcol,
+                        s.round,
+                        mut s.nodes,
+                        mut s.later,
+                        mut s.near,
+                    )
+                } else {
+                    let ginfo = grid(by, target)
+                    let (r0, _) = int.mul_wide(ginfo.inverse, source)
+                    let c0 = int.wrapping_sub(source, int.wrapping_mul(r0, ginfo.width))
+                    let rest0 = int.wrapping_add(apart(r0, ginfo.row), apart(c0, ginfo.column))
+                    init_guided_fast(mut s.later, mut s.nodes, source, rest0, s.round)
+                    guided_manhattan_fast(
+                        g,
+                        to,
+                        ginfo,
+                        s.round,
+                        mut s.nodes,
+                        mut s.later,
+                        mut s.near,
+                    )
+                }
+            } else {
+                Fallback
+            }
+        }
+    }
+    match fast {
+        Found(cost) => {
+            trace(mut s, source, target)
+            return Ok(Some(cost))
+        },
+        Missing => return Ok(None),
+        Fallback => {},
+    }
+    levels.next_round(mut s.nodes, mut s.round)
+    let mut overflow = false
+    let found = match by {
+        Table(
+            rest,
+        ) => guided_general(
+            g,
+            source,
+            target,
+            grid(by, target),
+            list.slice(rest, 0, list.len(rest)),
+            mut s,
+            mut overflow,
+        ),
+        Manhattan(
+            _,
+        ) => guided_general(
+            g,
+            source,
+            target,
+            grid(by, target),
+            list.slice(g.weight, 0, 0),
+            mut s,
+            mut overflow,
+        ),
+    }
+    if let Some(cost) = found {
         trace(mut s, source, target)
         return Ok(Some(cost))
     }
@@ -120,28 +213,1008 @@ pub fn astar(
     Ok(None)
 }
 
-// At a level, vertices settle by estimate and then ID. The heap for that has one word for each, so
-// it takes estimates below 2^32. A vertex with a greater one is odd, and so is one whose sum is
-// below the level, which takes an estimate that is not consistent. Sums stop at 2^64 - 1, and all
-// vertices of that level are odd.
-fn guided(
+fn init_guided_fast(
+    mut later: levels.Levels,
+    mut nodes: List[levels.Node],
+    source: u64,
+    rest0: u64,
+    round: u32,
+) noalloc {
+    let root: u32 = int.truncate(source)
+    levels.clear(mut later)
+    nodes[source].cost = 0
+    nodes[source].rest = rest0
+    nodes[source].previous = root
+    nodes[source].round = round
+    levels.join_shifted(mut later, mut nodes, 0, root, rest0)
+}
+
+fn drain_level_fast(
+    nodes: List[levels.Node],
+    mut near: List[u64],
+    first_v: u32,
+    size: u64,
+) -> u64 noalloc {
+    let mut n = size
+    let mut v = first_v
+    while v != LAST {
+        let x = nodes[v].rest << 32 | int.widen(v)
+        let mut at = n
+        n = int.wrapping_add(n, 1)
+        while at > 0 {
+            let above = (at - 1) >> 2
+            let parent = near[above]
+            if parent < x {
+                break
+            }
+            near[at] = parent
+            at = above
+        }
+        near[at] = x
+        v = nodes[v].next
+    }
+    n
+}
+
+type ExpandResult = Done(u64) | NeedPull | NeedDrain(u32) | NeedFallback
+
+fn expand_line_fast(
+    g: Graph,
+    target: u32,
+    round: u32,
+    first_in: u64,
+    size_in: u64,
+    mut nodes: List[levels.Node],
+    mut later: levels.Levels,
+    mut near: List[u64],
+) -> ExpandResult noalloc {
+    let target64: u64 = int.widen(target)
+    let mut size = size_in
+    let mut first = first_in
+    let mut level = later.level
+    loop {
+        let mut v = 0u32
+        let mut rep = MAX
+        if first != MAX {
+            if size != 0 && near[0] < first {
+                v = int.truncate(near[0])
+                rep = first
+            } else {
+                v = int.truncate(first)
+            }
+            first = MAX
+        } else if size != 0 {
+            v = int.truncate(near[0])
+            size = int.wrapping_sub(size, 1)
+            if size != 0 {
+                rep = near[size]
+            }
+        } else {
+            let bits = later.filled[0]
+            if bits != 0 {
+                later.filled[0] = bits & (bits - 1)
+                let bucket: u64 = int.widen(int.trailing_zeros(bits))
+                level = (level & ~63u64) | bucket
+                later.level = level
+                v = later.heads[bucket]
+                later.heads[bucket] = LAST
+            } else {
+                let w1 = later.filled[1]
+                if w1 != 0 {
+                    let b1: u64 = int.widen(int.trailing_zeros(w1))
+                    let slot = 64 | b1
+                    let head = later.heads[slot]
+                    if nodes[head].next == LAST {
+                        later.filled[1] = w1 & (w1 - 1)
+                        later.heads[slot] = LAST
+                        level = int.wrapping_add(nodes[head].cost, nodes[head].rest)
+                        later.level = level
+                        v = head
+                    } else {
+                        return NeedPull
+                    }
+                } else {
+                    return NeedPull
+                }
+            }
+            if level == MAX {
+                return NeedFallback
+            }
+            if nodes[v].next != LAST {
+                return NeedDrain(v)
+            }
+        }
+        if rep != MAX {
+            if size <= 1 {
+                near[0] = rep
+            } else {
+                let limit = order.min(size, list.len(near))
+                let mut at = 0u64
+                loop {
+                    let start = at << 2 | 1
+                    if start >= limit {
+                        break
+                    }
+                    let mut child = start
+                    let mut least = near[start]
+                    if start + 3 < limit {
+                        let a = least
+                        let b = near[start + 1]
+                        let c = near[start + 2]
+                        let d = near[start + 3]
+                        let left_v = order.min(a, b)
+                        let left_i = if b < a {
+                            start + 1
+                        } else {
+                            start
+                        }
+                        let right_v = order.min(c, d)
+                        let right_i = if d < c {
+                            start + 3
+                        } else {
+                            start + 2
+                        }
+                        child = if right_v < left_v {
+                            right_i
+                        } else {
+                            left_i
+                        }
+                        least = order.min(left_v, right_v)
+                    } else {
+                        for j in start + 1 .. limit {
+                            if near[j] < least {
+                                child = j
+                                least = near[j]
+                            }
+                        }
+                    }
+                    near[at] = least
+                    at = child
+                }
+                while at > 0 {
+                    let above = (at - 1) >> 2
+                    let parent = near[above]
+                    if parent < rep {
+                        break
+                    }
+                    near[at] = parent
+                    at = above
+                }
+                near[at] = rep
+            }
+        }
+        let cost = nodes[v].cost
+        if int.wrapping_add(cost, nodes[v].rest) != level {
+            continue
+        }
+        if v == target {
+            return Done(cost)
+        }
+        let start: u64 = int.widen(g.offsets[v])
+        let end: u64 = int.widen(g.offsets[int.widen(v) + 1])
+        let to = list.slice(g.to, start, end)
+        let weights = list.slice(g.weight, start, end)
+        for i in 0 .. list.len(to) {
+            let next = int.wrapping_add(cost, weights[i])
+            if next < cost {
+                return NeedFallback
+            }
+            let w = to[i]
+            let mut rest = 0u64
+            if nodes[w].round != round {
+                rest = apart(int.widen(w), target64)
+                nodes[w].round = round
+                nodes[w].rest = rest
+            } else {
+                let old_cost = nodes[w].cost
+                if old_cost <= next {
+                    continue
+                }
+                rest = nodes[w].rest
+                if int.wrapping_add(old_cost, rest) > level {
+                    levels.leave(mut later, mut nodes, w)
+                }
+            }
+            let key = int.wrapping_add(next, rest)
+            if key < next {
+                return NeedFallback
+            }
+            nodes[w].cost = next
+            nodes[w].previous = v
+            if key > level {
+                levels.join_shifted(mut later, mut nodes, level, w, key)
+            } else if key == level {
+                let x = rest << 32 | int.widen(w)
+                if first != MAX {
+                    push_near(mut near, mut size, order.max(first, x))
+                }
+                first = order.min(first, x)
+            } else {
+                return NeedFallback
+            }
+        }
+    }
+}
+
+fn guided_line_fast(
+    g: Graph,
+    target: u32,
+    round: u32,
+    mut nodes: List[levels.Node],
+    mut later: levels.Levels,
+    mut near: List[u64],
+) -> FastResult noalloc {
+    let mut first = MAX
+    let mut size = 0u64
+    loop {
+        match expand_line_fast(g, target, round, first, size, mut nodes, mut later, mut near) {
+            Done(cost) => return Found(cost),
+            NeedFallback => return Fallback,
+            NeedDrain(v) => {
+                size = drain_level_fast(nodes, mut near, v, 0)
+                first = MAX
+            },
+            NeedPull => {
+                let v = levels.pull_far(mut later, mut nodes)
+                if v == LAST {
+                    return Missing
+                }
+                if later.level == MAX {
+                    return Fallback
+                }
+                if nodes[v].next != LAST {
+                    size = drain_level_fast(nodes, mut near, v, 0)
+                    first = MAX
+                } else {
+                    size = 0
+                    first = nodes[v].rest << 32 | int.widen(v)
+                }
+            },
+        }
+    }
+}
+
+fn expand_pow2_fast(
+    g: Graph,
+    target: u32,
+    shift_m: u64,
+    mask_w: u64,
+    trow: u64,
+    tcol: u64,
+    round: u32,
+    first_in: u64,
+    size_in: u64,
+    mut nodes: List[levels.Node],
+    mut later: levels.Levels,
+    mut near: List[u64],
+) -> ExpandResult noalloc {
+    let mut size = size_in
+    let mut first = first_in
+    let mut level = later.level
+    loop {
+        let mut v = 0u32
+        let mut rep = MAX
+        if first != MAX {
+            if size != 0 && near[0] < first {
+                v = int.truncate(near[0])
+                rep = first
+            } else {
+                v = int.truncate(first)
+            }
+            first = MAX
+        } else if size != 0 {
+            v = int.truncate(near[0])
+            size = int.wrapping_sub(size, 1)
+            if size != 0 {
+                rep = near[size]
+            }
+        } else {
+            let bits = later.filled[0]
+            if bits != 0 {
+                later.filled[0] = bits & (bits - 1)
+                let bucket: u64 = int.widen(int.trailing_zeros(bits))
+                level = (level & ~63u64) | bucket
+                later.level = level
+                v = later.heads[bucket]
+                later.heads[bucket] = LAST
+            } else {
+                let w1 = later.filled[1]
+                if w1 != 0 {
+                    let b1: u64 = int.widen(int.trailing_zeros(w1))
+                    let slot = 64 | b1
+                    let head = later.heads[slot]
+                    if nodes[head].next == LAST {
+                        later.filled[1] = w1 & (w1 - 1)
+                        later.heads[slot] = LAST
+                        level = int.wrapping_add(nodes[head].cost, nodes[head].rest)
+                        later.level = level
+                        v = head
+                    } else {
+                        return NeedPull
+                    }
+                } else {
+                    return NeedPull
+                }
+            }
+            if level == MAX {
+                return NeedFallback
+            }
+            if nodes[v].next != LAST {
+                return NeedDrain(v)
+            }
+        }
+        if rep != MAX {
+            if size <= 1 {
+                near[0] = rep
+            } else {
+                let limit = order.min(size, list.len(near))
+                let mut at = 0u64
+                loop {
+                    let start = at << 2 | 1
+                    if start >= limit {
+                        break
+                    }
+                    let mut child = start
+                    let mut least = near[start]
+                    if start + 3 < limit {
+                        let a = least
+                        let b = near[start + 1]
+                        let c = near[start + 2]
+                        let d = near[start + 3]
+                        let left_v = order.min(a, b)
+                        let left_i = if b < a {
+                            start + 1
+                        } else {
+                            start
+                        }
+                        let right_v = order.min(c, d)
+                        let right_i = if d < c {
+                            start + 3
+                        } else {
+                            start + 2
+                        }
+                        child = if right_v < left_v {
+                            right_i
+                        } else {
+                            left_i
+                        }
+                        least = order.min(left_v, right_v)
+                    } else {
+                        for j in start + 1 .. limit {
+                            if near[j] < least {
+                                child = j
+                                least = near[j]
+                            }
+                        }
+                    }
+                    near[at] = least
+                    at = child
+                }
+                while at > 0 {
+                    let above = (at - 1) >> 2
+                    let parent = near[above]
+                    if parent < rep {
+                        break
+                    }
+                    near[at] = parent
+                    at = above
+                }
+                near[at] = rep
+            }
+        }
+        let cost = nodes[v].cost
+        if int.wrapping_add(cost, nodes[v].rest) != level {
+            continue
+        }
+        if v == target {
+            return Done(cost)
+        }
+        let start: u64 = int.widen(g.offsets[v])
+        let end: u64 = int.widen(g.offsets[int.widen(v) + 1])
+        let to = list.slice(g.to, start, end)
+        let weights = list.slice(g.weight, start, end)
+        for i in 0 .. list.len(to) {
+            let next = int.wrapping_add(cost, weights[i])
+            if next < cost {
+                return NeedFallback
+            }
+            let w = to[i]
+            let mut rest = 0u64
+            if nodes[w].round != round {
+                let w64: u64 = int.widen(w)
+                rest = int.wrapping_add(apart(w64 >> shift_m, trow), apart(w64 & mask_w, tcol))
+                nodes[w].round = round
+                nodes[w].rest = rest
+            } else {
+                let old_cost = nodes[w].cost
+                if old_cost <= next {
+                    continue
+                }
+                rest = nodes[w].rest
+                if int.wrapping_add(old_cost, rest) > level {
+                    levels.leave(mut later, mut nodes, w)
+                }
+            }
+            let key = int.wrapping_add(next, rest)
+            if key < next {
+                return NeedFallback
+            }
+            nodes[w].cost = next
+            nodes[w].previous = v
+            if key > level {
+                levels.join_shifted(mut later, mut nodes, level, w, key)
+            } else if key == level {
+                let x = rest << 32 | int.widen(w)
+                if first != MAX {
+                    push_near(mut near, mut size, order.max(first, x))
+                }
+                first = order.min(first, x)
+            } else {
+                return NeedFallback
+            }
+        }
+    }
+}
+
+fn guided_pow2_fast(
+    g: Graph,
+    target: u32,
+    shift_w: u64,
+    mask_w: u64,
+    trow: u64,
+    tcol: u64,
+    round: u32,
+    mut nodes: List[levels.Node],
+    mut later: levels.Levels,
+    mut near: List[u64],
+) -> FastResult noalloc {
+    let shift_m = shift_w & 63
+    let mut first = MAX
+    let mut size = 0u64
+    loop {
+        match expand_pow2_fast(
+            g,
+            target,
+            shift_m,
+            mask_w,
+            trow,
+            tcol,
+            round,
+            first,
+            size,
+            mut nodes,
+            mut later,
+            mut near,
+        ) {
+            Done(cost) => return Found(cost),
+            NeedFallback => return Fallback,
+            NeedDrain(v) => {
+                size = drain_level_fast(nodes, mut near, v, 0)
+                first = MAX
+            },
+            NeedPull => {
+                let v = levels.pull_far(mut later, mut nodes)
+                if v == LAST {
+                    return Missing
+                }
+                if later.level == MAX {
+                    return Fallback
+                }
+                if nodes[v].next != LAST {
+                    size = drain_level_fast(nodes, mut near, v, 0)
+                    first = MAX
+                } else {
+                    size = 0
+                    first = nodes[v].rest << 32 | int.widen(v)
+                }
+            },
+        }
+    }
+}
+
+fn expand_manhattan_fast(
+    g: Graph,
+    target: u32,
+    by: Grid,
+    round: u32,
+    first_in: u64,
+    size_in: u64,
+    mut nodes: List[levels.Node],
+    mut later: levels.Levels,
+    mut near: List[u64],
+) -> ExpandResult noalloc {
+    let inv = by.inverse
+    let width = by.width
+    let trow = by.row
+    let tcol = by.column
+    let mut size = size_in
+    let mut first = first_in
+    let mut level = later.level
+    loop {
+        let mut v = 0u32
+        let mut rep = MAX
+        if first != MAX {
+            if size != 0 && near[0] < first {
+                v = int.truncate(near[0])
+                rep = first
+            } else {
+                v = int.truncate(first)
+            }
+            first = MAX
+        } else if size != 0 {
+            v = int.truncate(near[0])
+            size = int.wrapping_sub(size, 1)
+            if size != 0 {
+                rep = near[size]
+            }
+        } else {
+            let bits = later.filled[0]
+            if bits != 0 {
+                later.filled[0] = bits & (bits - 1)
+                let bucket: u64 = int.widen(int.trailing_zeros(bits))
+                level = (level & ~63u64) | bucket
+                later.level = level
+                v = later.heads[bucket]
+                later.heads[bucket] = LAST
+            } else {
+                let w1 = later.filled[1]
+                if w1 != 0 {
+                    let b1: u64 = int.widen(int.trailing_zeros(w1))
+                    let slot = 64 | b1
+                    let head = later.heads[slot]
+                    if nodes[head].next == LAST {
+                        later.filled[1] = w1 & (w1 - 1)
+                        later.heads[slot] = LAST
+                        level = int.wrapping_add(nodes[head].cost, nodes[head].rest)
+                        later.level = level
+                        v = head
+                    } else {
+                        return NeedPull
+                    }
+                } else {
+                    return NeedPull
+                }
+            }
+            if level == MAX {
+                return NeedFallback
+            }
+            if nodes[v].next != LAST {
+                return NeedDrain(v)
+            }
+        }
+        if rep != MAX {
+            if size <= 1 {
+                near[0] = rep
+            } else {
+                let limit = order.min(size, list.len(near))
+                let mut at = 0u64
+                loop {
+                    let start = at << 2 | 1
+                    if start >= limit {
+                        break
+                    }
+                    let mut child = start
+                    let mut least = near[start]
+                    if start + 3 < limit {
+                        let a = least
+                        let b = near[start + 1]
+                        let c = near[start + 2]
+                        let d = near[start + 3]
+                        let left_v = order.min(a, b)
+                        let left_i = if b < a {
+                            start + 1
+                        } else {
+                            start
+                        }
+                        let right_v = order.min(c, d)
+                        let right_i = if d < c {
+                            start + 3
+                        } else {
+                            start + 2
+                        }
+                        child = if right_v < left_v {
+                            right_i
+                        } else {
+                            left_i
+                        }
+                        least = order.min(left_v, right_v)
+                    } else {
+                        for j in start + 1 .. limit {
+                            if near[j] < least {
+                                child = j
+                                least = near[j]
+                            }
+                        }
+                    }
+                    near[at] = least
+                    at = child
+                }
+                while at > 0 {
+                    let above = (at - 1) >> 2
+                    let parent = near[above]
+                    if parent < rep {
+                        break
+                    }
+                    near[at] = parent
+                    at = above
+                }
+                near[at] = rep
+            }
+        }
+        let cost = nodes[v].cost
+        if int.wrapping_add(cost, nodes[v].rest) != level {
+            continue
+        }
+        if v == target {
+            return Done(cost)
+        }
+        let start: u64 = int.widen(g.offsets[v])
+        let end: u64 = int.widen(g.offsets[int.widen(v) + 1])
+        let to = list.slice(g.to, start, end)
+        let weights = list.slice(g.weight, start, end)
+        for i in 0 .. list.len(to) {
+            let next = int.wrapping_add(cost, weights[i])
+            if next < cost {
+                return NeedFallback
+            }
+            let w = to[i]
+            let mut rest = 0u64
+            if nodes[w].round != round {
+                let w64: u64 = int.widen(w)
+                let (rw, _) = int.mul_wide(inv, w64)
+                let cw = int.wrapping_sub(w64, int.wrapping_mul(rw, width))
+                rest = int.wrapping_add(apart(rw, trow), apart(cw, tcol))
+                nodes[w].round = round
+                nodes[w].rest = rest
+            } else {
+                let old_cost = nodes[w].cost
+                if old_cost <= next {
+                    continue
+                }
+                rest = nodes[w].rest
+                if int.wrapping_add(old_cost, rest) > level {
+                    levels.leave(mut later, mut nodes, w)
+                }
+            }
+            let key = int.wrapping_add(next, rest)
+            if key < next {
+                return NeedFallback
+            }
+            nodes[w].cost = next
+            nodes[w].previous = v
+            if key > level {
+                levels.join_shifted(mut later, mut nodes, level, w, key)
+            } else if key == level {
+                let x = rest << 32 | int.widen(w)
+                if first != MAX {
+                    push_near(mut near, mut size, order.max(first, x))
+                }
+                first = order.min(first, x)
+            } else {
+                return NeedFallback
+            }
+        }
+    }
+}
+
+fn guided_manhattan_fast(
+    g: Graph,
+    target: u32,
+    by: Grid,
+    round: u32,
+    mut nodes: List[levels.Node],
+    mut later: levels.Levels,
+    mut near: List[u64],
+) -> FastResult noalloc {
+    let mut first = MAX
+    let mut size = 0u64
+    loop {
+        match expand_manhattan_fast(
+            g,
+            target,
+            by,
+            round,
+            first,
+            size,
+            mut nodes,
+            mut later,
+            mut near,
+        ) {
+            Done(cost) => return Found(cost),
+            NeedFallback => return Fallback,
+            NeedDrain(v) => {
+                size = drain_level_fast(nodes, mut near, v, 0)
+                first = MAX
+            },
+            NeedPull => {
+                let v = levels.pull_far(mut later, mut nodes)
+                if v == LAST {
+                    return Missing
+                }
+                if later.level == MAX {
+                    return Fallback
+                }
+                if nodes[v].next != LAST {
+                    size = drain_level_fast(nodes, mut near, v, 0)
+                    first = MAX
+                } else {
+                    size = 0
+                    first = nodes[v].rest << 32 | int.widen(v)
+                }
+            },
+        }
+    }
+}
+
+fn expand_table_fast(
+    g: Graph,
+    target: u32,
+    table: List[u64],
+    round: u32,
+    first_in: u64,
+    size_in: u64,
+    mut nodes: List[levels.Node],
+    mut later: levels.Levels,
+    mut near: List[u64],
+) -> ExpandResult noalloc {
+    let tlen = list.len(table)
+    let mut size = size_in
+    let mut first = first_in
+    let mut level = later.level
+    loop {
+        let mut v = 0u32
+        let mut rep = MAX
+        if first != MAX {
+            if size != 0 && near[0] < first {
+                v = int.truncate(near[0])
+                rep = first
+            } else {
+                v = int.truncate(first)
+            }
+            first = MAX
+        } else if size != 0 {
+            v = int.truncate(near[0])
+            size = int.wrapping_sub(size, 1)
+            if size != 0 {
+                rep = near[size]
+            }
+        } else {
+            let bits = later.filled[0]
+            if bits != 0 {
+                later.filled[0] = bits & (bits - 1)
+                let bucket: u64 = int.widen(int.trailing_zeros(bits))
+                level = (level & ~63u64) | bucket
+                later.level = level
+                v = later.heads[bucket]
+                later.heads[bucket] = LAST
+            } else {
+                let w1 = later.filled[1]
+                if w1 != 0 {
+                    let b1: u64 = int.widen(int.trailing_zeros(w1))
+                    let slot = 64 | b1
+                    let head = later.heads[slot]
+                    if nodes[head].next == LAST {
+                        later.filled[1] = w1 & (w1 - 1)
+                        later.heads[slot] = LAST
+                        level = int.wrapping_add(nodes[head].cost, nodes[head].rest)
+                        later.level = level
+                        v = head
+                    } else {
+                        return NeedPull
+                    }
+                } else {
+                    return NeedPull
+                }
+            }
+            if level == MAX {
+                return NeedFallback
+            }
+            if nodes[v].next != LAST {
+                return NeedDrain(v)
+            }
+        }
+        if rep != MAX {
+            if size <= 1 {
+                near[0] = rep
+            } else {
+                let limit = order.min(size, list.len(near))
+                let mut at = 0u64
+                loop {
+                    let start = at << 2 | 1
+                    if start >= limit {
+                        break
+                    }
+                    let mut child = start
+                    let mut least = near[start]
+                    if start + 3 < limit {
+                        let a = least
+                        let b = near[start + 1]
+                        let c = near[start + 2]
+                        let d = near[start + 3]
+                        let left_v = order.min(a, b)
+                        let left_i = if b < a {
+                            start + 1
+                        } else {
+                            start
+                        }
+                        let right_v = order.min(c, d)
+                        let right_i = if d < c {
+                            start + 3
+                        } else {
+                            start + 2
+                        }
+                        child = if right_v < left_v {
+                            right_i
+                        } else {
+                            left_i
+                        }
+                        least = order.min(left_v, right_v)
+                    } else {
+                        for j in start + 1 .. limit {
+                            if near[j] < least {
+                                child = j
+                                least = near[j]
+                            }
+                        }
+                    }
+                    near[at] = least
+                    at = child
+                }
+                while at > 0 {
+                    let above = (at - 1) >> 2
+                    let parent = near[above]
+                    if parent < rep {
+                        break
+                    }
+                    near[at] = parent
+                    at = above
+                }
+                near[at] = rep
+            }
+        }
+        let cost = nodes[v].cost
+        if int.wrapping_add(cost, nodes[v].rest) != level {
+            continue
+        }
+        if v == target {
+            return Done(cost)
+        }
+        let start: u64 = int.widen(g.offsets[v])
+        let end: u64 = int.widen(g.offsets[int.widen(v) + 1])
+        let to = list.slice(g.to, start, end)
+        let weights = list.slice(g.weight, start, end)
+        for i in 0 .. list.len(to) {
+            let next = int.wrapping_add(cost, weights[i])
+            if next < cost {
+                return NeedFallback
+            }
+            let w = to[i]
+            let mut rest = 0u64
+            if nodes[w].round != round {
+                rest = if int.widen(w) < tlen {
+                    table[w]
+                } else {
+                    0
+                }
+                if rest >= NEAR_BOUND {
+                    return NeedFallback
+                }
+                nodes[w].round = round
+                nodes[w].rest = rest
+            } else {
+                let old_cost = nodes[w].cost
+                if old_cost <= next {
+                    continue
+                }
+                rest = nodes[w].rest
+                if int.wrapping_add(old_cost, rest) > level {
+                    levels.leave(mut later, mut nodes, w)
+                }
+            }
+            let key = int.wrapping_add(next, rest)
+            if key < next {
+                return NeedFallback
+            }
+            nodes[w].cost = next
+            nodes[w].previous = v
+            if key > level {
+                levels.join_shifted(mut later, mut nodes, level, w, key)
+            } else if key == level {
+                let x = rest << 32 | int.widen(w)
+                if first != MAX {
+                    push_near(mut near, mut size, order.max(first, x))
+                }
+                first = order.min(first, x)
+            } else {
+                return NeedFallback
+            }
+        }
+    }
+}
+
+fn guided_table_fast(
+    g: Graph,
+    target: u32,
+    table: List[u64],
+    round: u32,
+    mut nodes: List[levels.Node],
+    mut later: levels.Levels,
+    mut near: List[u64],
+) -> FastResult noalloc {
+    let mut first = MAX
+    let mut size = 0u64
+    loop {
+        match expand_table_fast(
+            g,
+            target,
+            table,
+            round,
+            first,
+            size,
+            mut nodes,
+            mut later,
+            mut near,
+        ) {
+            Done(cost) => return Found(cost),
+            NeedFallback => return Fallback,
+            NeedDrain(v) => {
+                size = drain_level_fast(nodes, mut near, v, 0)
+                first = MAX
+            },
+            NeedPull => {
+                let v = levels.pull_far(mut later, mut nodes)
+                if v == LAST {
+                    return Missing
+                }
+                if later.level == MAX {
+                    return Fallback
+                }
+                if nodes[v].next != LAST {
+                    size = drain_level_fast(nodes, mut near, v, 0)
+                    first = MAX
+                } else {
+                    size = 0
+                    first = nodes[v].rest << 32 | int.widen(v)
+                }
+            },
+        }
+    }
+}
+
+fn estimate_general(by: Grid, table: List[u64], v: u64) -> u64 noalloc {
+    if by.inverse == 0 {
+        return if v < list.len(table) {
+            table[v]
+        } else {
+            0
+        }
+    }
+    let (row, _) = int.mul_wide(by.inverse, v)
+    let column = int.wrapping_sub(v, int.wrapping_mul(row, by.width))
+    int.wrapping_add(apart(row, by.row), apart(column, by.column))
+}
+
+// General A* fallback handling inconsistent estimates, estimates >= 2^32, and u64 distance overflow.
+fn guided_general(
     g: Graph,
     source: u64,
-    target: u32,
+    target: u64,
     by: Grid,
     table: List[u64],
     mut s: AStarScratch,
     mut overflow: bool,
 ) -> Option[u64] noalloc {
-    let round = s.round
     let root: u32 = int.truncate(source)
+    let round = s.round
     levels.clear(mut s.later)
     s.odd.size = 0
-    let rest = estimate(by, table, root)
-    s.nodes[source] = levels.Node(cost: 0, rest, previous: root, round, next: LAST, back: LAST)
-    let _ = levels.join(mut s.later, mut s.nodes, root, rest)
+    let start_rest = estimate_general(by, table, source)
+    s.nodes[source].cost = 0
+    s.nodes[source].rest = start_rest
+    s.nodes[source].previous = root
+    s.nodes[source].round = round
+    levels.join_shifted(mut s.later, mut s.nodes, 0, root, start_rest)
     let mut size = 0u64
-    // The first of the vertices that the last one put at the level. It seldom has to enter the heap.
     let mut first = MAX
     let mut level = 0u64
     let mut bound = 0u64
@@ -170,14 +1243,14 @@ fn guided(
             bound = if level == MAX {
                 0
             } else {
-                0x1_0000_0000
+                NEAR_BOUND
             }
-            // Most levels have one vertex if few sums are equal.
             if s.nodes[v].next != LAST {
                 while v != LAST {
                     let next = s.nodes[v].next
-                    if s.nodes[v].rest < bound {
-                        push_near(mut s.near, mut size, s.nodes[v].rest << 32 | int.widen(v))
+                    let rest = s.nodes[v].rest
+                    if rest < bound {
+                        push_near(mut s.near, mut size, rest << 32 | int.widen(v))
                     } else {
                         vertex_heap.lower(mut s.odd, mut s.nodes, v)
                     }
@@ -185,7 +1258,12 @@ fn guided(
                 }
                 continue
             }
-        } else if s.odd.size > 0 && (size == 0 || levels.key(s.nodes[s.odd.slots[0]]) < level) {
+        } else if s.odd.size > 0
+            && (
+                size == 0
+                    || int.wrapping_add(s.nodes[s.odd.slots[0]].cost, s.nodes[s.odd.slots[0]].rest)
+                        < level
+            ) {
             v = vertex_heap.pop(mut s.odd, mut s.nodes)
             odd = true
         } else {
@@ -194,13 +1272,11 @@ fn guided(
             let last = s.near[size]
             sink(mut s.near, size, last)
         }
-        let node = s.nodes[v]
-        // Its cost has fallen since, and it settled before the others.
-        if levels.key(node) != level && !odd {
+        let cost = s.nodes[v].cost
+        if !odd && int.wrapping_add(cost, s.nodes[v].rest) != level {
             continue
         }
-        let cost = node.cost
-        if v == target {
+        if int.widen(v) == target {
             return Some(cost)
         }
         let start: u64 = int.widen(g.offsets[v])
@@ -216,36 +1292,36 @@ fn guided(
             let w = to[i]
             let mut rest = 0u64
             if s.nodes[w].round != round {
-                rest = estimate(by, table, w)
+                rest = estimate_general(by, table, int.widen(w))
+                s.nodes[w].round = round
+                s.nodes[w].rest = rest
             } else {
-                if s.nodes[w].cost <= next {
+                let old_cost = s.nodes[w].cost
+                if old_cost <= next {
                     continue
                 }
                 rest = s.nodes[w].rest
-                let key = s.nodes[w].cost + rest
-                if key > level {
-                    levels.leave(mut s.later, mut s.nodes, w, key)
+                let old_key = int.wrapping_add(old_cost, rest)
+                if old_key > level {
+                    levels.leave(mut s.later, mut s.nodes, w)
                 }
-                if key == MAX {
-                    rest = estimate(by, table, w)
+                if old_key == MAX {
+                    rest = estimate_general(by, table, int.widen(w))
+                    s.nodes[w].rest = rest
                 }
             }
             let mut key = int.wrapping_add(next, rest)
             if key < next {
                 rest = MAX - next
                 key = MAX
-            }
-            if key > level {
-                let after = levels.join(mut s.later, mut s.nodes, w, key)
-                s.nodes[
-                    w
-                ] = levels.Node(cost: next, rest, previous: v, round, next: after, back: LAST)
-                continue
+                s.nodes[w].rest = rest
             }
             s.nodes[w].cost = next
-            s.nodes[w].rest = rest
             s.nodes[w].previous = v
-            s.nodes[w].round = round
+            if key > level {
+                levels.join_shifted(mut s.later, mut s.nodes, level, w, key)
+                continue
+            }
             if key == level && rest < bound {
                 let x = rest << 32 | int.widen(w)
                 if first != MAX {
@@ -261,18 +1337,15 @@ fn guided(
 
 // A four-way heap of whole numbers.
 fn push_near(mut near: List[u64], mut size: u64, x: u64) noalloc {
-    size += 1
-    rise(mut near, size - 1, x)
-}
-
-fn rise(mut near: List[u64], from: u64, x: u64) noalloc {
-    let mut at = from
+    let mut at = size
+    size = at + 1
     while at > 0 {
-        let above = (at - 1) / 4
-        if near[above] < x {
+        let above = (at - 1) >> 2
+        let parent = near[above]
+        if parent < x {
             break
         }
-        near[at] = near[above]
+        near[at] = parent
         at = above
     }
     near[at] = x
@@ -281,38 +1354,40 @@ fn rise(mut near: List[u64], from: u64, x: u64) noalloc {
 // Put a number in the place of the least. The hole sinks all the way before the number fills it,
 // which seldom has to rise far.
 fn sink(mut near: List[u64], size: u64, x: u64) noalloc {
+    let limit = order.min(size, list.len(near))
     let mut at = 0u64
     loop {
         let start = at << 2 | 1
-        if start >= size {
+        if start >= limit {
             break
         }
         let mut child = start
         let mut least = near[start]
-        if int.wrapping_add(start, 3) < size {
+        if start + 3 < limit {
+            let a = least
             let b = near[start + 1]
             let c = near[start + 2]
             let d = near[start + 3]
-            let left = if b < least {
+            let left_v = order.min(a, b)
+            let left_i = if b < a {
                 start + 1
             } else {
                 start
             }
-            let right = if d < c {
+            let right_v = order.min(c, d)
+            let right_i = if d < c {
                 start + 3
             } else {
                 start + 2
             }
-            least = order.min(least, b)
-            let other = order.min(c, d)
-            child = if other < least {
-                right
+            child = if right_v < left_v {
+                right_i
             } else {
-                left
+                left_i
             }
-            least = order.min(least, other)
+            least = order.min(left_v, right_v)
         } else {
-            for i in start + 1 .. size {
+            for i in start + 1 .. limit {
                 if near[i] < least {
                     child = i
                     least = near[i]
@@ -322,22 +1397,32 @@ fn sink(mut near: List[u64], size: u64, x: u64) noalloc {
         near[at] = least
         at = child
     }
-    rise(mut near, at, x)
+    while at > 0 {
+        let above = (at - 1) >> 2
+        let parent = near[above]
+        if parent < x {
+            break
+        }
+        near[at] = parent
+        at = above
+    }
+    near[at] = x
 }
 
 fn trace(mut s: AStarScratch, source: u64, target: u64) noalloc {
+    let src: u32 = int.truncate(source)
     let mut count = 1u64
-    let mut v = target
-    while v != source {
-        v = int.widen(s.nodes[v].previous)
-        count += 1
+    let mut v: u32 = int.truncate(target)
+    while v != src {
+        v = s.nodes[v].previous
+        count = int.wrapping_add(count, 1)
     }
     s.length = count
-    v = target
+    v = int.truncate(target)
     while count > 0 {
-        count -= 1
-        s.path[count] = v
-        v = int.widen(s.nodes[v].previous)
+        count = int.wrapping_sub(count, 1)
+        s.path[count] = int.widen(v)
+        v = s.nodes[v].previous
     }
 }
 
@@ -547,6 +1632,7 @@ fn join(
                 g,
                 0,
                 s.round,
+                shift,
                 mut s.nodes,
                 mut s.ahead,
                 mut ahead,
@@ -560,6 +1646,7 @@ fn join(
                 reverse,
                 1,
                 s.round,
+                shift,
                 mut s.nodes,
                 mut s.behind,
                 mut behind,
@@ -594,6 +1681,7 @@ fn settle(
     g: Graph,
     side: u32,
     round: u32,
+    shift: u64,
     mut nodes: List[levels.Node],
     mut later: levels.Levels,
     mut front: Front,
@@ -602,11 +1690,15 @@ fn settle(
     mut stack: List[u32],
     mut overflow: bool,
 ) noalloc {
+    let shift_m = shift & 63
+    let level = later.level
     let mut waiting = front.open
     let mut limit = best
+    let mut stack_size = size
+    let mut did_overflow = false
     let mut at = front.first
     while at != LAST {
-        let v = at / 2
+        let v = at >> 1
         let cost = nodes[at].cost
         at = nodes[at].next
         waiting = int.wrapping_sub(waiting, 1)
@@ -622,7 +1714,7 @@ fn settle(
             let weight = weights[i]
             if weight > room {
                 if int.wrapping_add(cost, weight) < cost {
-                    overflow = true
+                    did_overflow = true
                 }
                 continue
             }
@@ -632,15 +1724,14 @@ fn settle(
                 if nodes[w].cost <= next {
                     continue
                 }
-                let old = nodes[w].cost
-                levels.leave(mut later, mut nodes, w, old)
+                levels.leave(mut later, mut nodes, w)
             } else {
                 waiting = int.wrapping_add(waiting, 1)
+                nodes[w].previous = LAST
+                nodes[w].round = round
             }
-            let after = levels.join(mut later, mut nodes, w, next)
-            nodes[
-                w
-            ] = levels.Node(cost: next, rest: 0, previous: LAST, round, next: after, back: LAST)
+            nodes[w].cost = next
+            levels.join_shifted(mut later, mut nodes, level, w, next >> shift_m)
             let other = w ^ 1
             if nodes[other].round != round {
                 continue
@@ -648,7 +1739,7 @@ fn settle(
             let rest = nodes[other].cost
             if rest > limit - next {
                 if rest > MAX - next {
-                    overflow = true
+                    did_overflow = true
                 }
                 continue
             }
@@ -656,87 +1747,105 @@ fn settle(
             if total < limit {
                 limit = total
                 room = total - cost
-                size = 0
+                stack_size = 0
             }
-            stack[size] = w / 2
-            size += 1
+            stack[stack_size] = w >> 1
+            stack_size = int.wrapping_add(stack_size, 1)
         }
     }
     best = limit
+    size = stack_size
+    if did_overflow {
+        overflow = true
+    }
     front.open = waiting
     front.first = levels.pull(mut later, mut nodes)
 }
 
-fn ahead(s: BidirScratch, v: u32) -> levels.Node noalloc {
-    s.nodes[v << 1]
-}
-
-fn behind(s: BidirScratch, v: u32) -> levels.Node noalloc {
-    s.nodes[v << 1 | 1]
-}
-
 // Give the vertices of all cheapest paths past the meeting points their cost from the source.
 fn carry(g: Graph, mut s: BidirScratch) noalloc {
-    while s.size > 0 {
-        s.size -= 1
-        let v = s.stack[s.size]
-        let rest = behind(s, v).cost
-        for i in g.offsets[v] .. g.offsets[int.widen(v) + 1] {
-            let w = g.to[i]
-            let node = behind(s, w)
-            if !leads(node, s.round, g.weight[i], rest) {
+    let round = s.round
+    let best = s.best
+    let mut stack_size = s.size
+    while stack_size > 0 {
+        stack_size -= 1
+        let v = s.stack[stack_size]
+        let rest = s.nodes[v << 1 | 1].cost
+        let start: u64 = int.widen(g.offsets[v])
+        let end: u64 = int.widen(g.offsets[int.widen(v) + 1])
+        let to = list.slice(g.to, start, end)
+        let weights = list.slice(g.weight, start, end)
+        for i in 0 .. list.len(to) {
+            let w = to[i]
+            let bidx = w << 1 | 1
+            if s.nodes[bidx].round != round {
                 continue
             }
-            let cost = s.best - node.cost
-            let old = ahead(s, w)
-            if old.round == s.round && old.cost == cost {
+            let far = s.nodes[bidx].cost
+            if far > rest || rest - far != weights[i] {
                 continue
             }
-            s.nodes[
-                2 * w
-            ] = levels.Node(cost, rest: 0, previous: LAST, round: s.round, next: 0, back: 0)
-            s.stack[s.size] = w
-            s.size += 1
+            let cost = best - far
+            let aidx = w << 1
+            if s.nodes[aidx].round == round && s.nodes[aidx].cost == cost {
+                continue
+            }
+            s.nodes[aidx].cost = cost
+            s.nodes[aidx].previous = LAST
+            s.nodes[aidx].round = round
+            s.stack[stack_size] = w
+            stack_size += 1
         }
     }
-}
-
-fn leads(node: levels.Node, round: u32, weight: u64, cost: u64) -> bool noalloc {
-    node.round == round && node.cost <= cost && cost - node.cost == weight
+    s.size = 0
 }
 
 // The vertex that Dijkstra settles first of those before v on a cheapest path. Of those with the
 // least cost, that is the lowest unless arcs of weight zero join vertices of that cost.
 fn predecessor(g: Graph, reverse: Graph, mut s: BidirScratch, source: u32, v: u32) -> u32 noalloc {
-    let cost = ahead(s, v).cost
-    let start = reverse.offsets[v]
-    let end = reverse.offsets[int.widen(v) + 1]
+    let round = s.round
+    let cost = s.nodes[v << 1].cost
+    let start: u64 = int.widen(reverse.offsets[v])
+    let end: u64 = int.widen(reverse.offsets[int.widen(v) + 1])
+    let to = list.slice(reverse.to, start, end)
+    let weights = list.slice(reverse.weight, start, end)
+    let n = list.len(to)
     let mut from = LAST
     let mut least = MAX
     let mut single = true
-    for i in start .. end {
-        let u = reverse.to[i]
-        let node = ahead(s, u)
-        if !leads(node, s.round, reverse.weight[i], cost) || (from != LAST && node.cost > least) {
+    for i in 0 .. n {
+        let u = to[i]
+        let aidx = u << 1
+        if s.nodes[aidx].round != round {
             continue
         }
-        single = from == LAST || node.cost < least || (single && u == from)
+        let ucost = s.nodes[aidx].cost
+        if ucost > cost || cost - ucost != weights[i] || (from != LAST && ucost > least) {
+            continue
+        }
+        single = from == LAST || ucost < least || (single && u == from)
         from = u
-        least = node.cost
+        least = ucost
     }
     if single {
         return from
     }
-    if ahead(s, from).previous == LAST {
+    if s.nodes[from << 1].previous == LAST {
         rank(g, reverse, mut s, source, v, least)
     }
-    for i in start .. end {
-        let u = reverse.to[i]
-        let node = ahead(s, u)
-        if leads(node, s.round, reverse.weight[i], cost)
-            && node.cost == least
-            && node.previous < ahead(s, from).previous {
-            from = u
+    let mut best_prev = s.nodes[from << 1].previous
+    for i in 0 .. n {
+        let u = to[i]
+        let aidx = u << 1
+        if s.nodes[aidx].round == round {
+            let ucost = s.nodes[aidx].cost
+            if ucost == least && ucost <= cost && cost - ucost == weights[i] {
+                let prev = s.nodes[aidx].previous
+                if prev < best_prev {
+                    from = u
+                    best_prev = prev
+                }
+            }
         }
     }
     from
@@ -746,18 +1855,23 @@ fn predecessor(g: Graph, reverse: Graph, mut s: BidirScratch, source: u32, v: u3
 // the order in which Dijkstra settles them. It takes the lowest open ID, and a vertex opens at the
 // start only if an arc of positive weight leads to it. The numbers take the place of predecessors.
 fn rank(g: Graph, reverse: Graph, mut s: BidirScratch, source: u32, v: u32, level: u64) noalloc {
+    let round = s.round
     s.tied.size = 0
-    let cost = ahead(s, v).cost
+    let cost = s.nodes[v << 1].cost
     let mut size = 0u64
     for i in reverse.offsets[v] .. reverse.offsets[int.widen(v) + 1] {
         let u = reverse.to[i]
-        let node = ahead(s, u)
-        if leads(node, s.round, reverse.weight[i], cost)
-            && node.cost == level
-            && node.previous == LAST {
-            s.nodes[2 * u].previous = CLOSED
-            s.stack[size] = u
-            size += 1
+        let aidx = u << 1
+        if s.nodes[aidx].round == round {
+            let ucost = s.nodes[aidx].cost
+            if ucost == level
+                && ucost <= cost
+                && cost - ucost == reverse.weight[i]
+                && s.nodes[aidx].previous == LAST {
+                s.nodes[aidx].previous = CLOSED
+                s.stack[size] = u
+                size += 1
+            }
         }
     }
     while size > 0 {
@@ -766,35 +1880,39 @@ fn rank(g: Graph, reverse: Graph, mut s: BidirScratch, source: u32, v: u32, leve
         let mut open = w == source
         for i in reverse.offsets[w] .. reverse.offsets[int.widen(w) + 1] {
             let u = reverse.to[i]
-            let node = ahead(s, u)
-            if !leads(node, s.round, reverse.weight[i], level) {
+            let aidx = u << 1
+            if s.nodes[aidx].round != round {
                 continue
             }
-            if node.cost != level {
+            let ucost = s.nodes[aidx].cost
+            if ucost > level || level - ucost != reverse.weight[i] {
+                continue
+            }
+            if ucost != level {
                 open = true
-            } else if node.previous == LAST {
-                s.nodes[2 * u].previous = CLOSED
+            } else if s.nodes[aidx].previous == LAST {
+                s.nodes[aidx].previous = CLOSED
                 s.stack[size] = u
                 size += 1
             }
         }
         if open {
-            vertex_heap.lower(mut s.tied, mut s.nodes, 2 * w)
+            vertex_heap.lower(mut s.tied, mut s.nodes, w << 1)
         }
     }
     let mut count = 0u32
     while s.tied.size > 0 {
-        let u = vertex_heap.pop(mut s.tied, mut s.nodes) / 2
-        s.nodes[2 * u].previous = count
+        let u = vertex_heap.pop(mut s.tied, mut s.nodes) >> 1
+        s.nodes[u << 1].previous = count
         count += 1
         for i in g.offsets[u] .. g.offsets[int.widen(u) + 1] {
             let w = g.to[i]
-            let node = ahead(s, w)
+            let aidx = w << 1
             if g.weight[i] == 0
-                && node.round == s.round
-                && node.cost == level
-                && node.previous == CLOSED {
-                vertex_heap.lower(mut s.tied, mut s.nodes, 2 * w)
+                && s.nodes[aidx].round == round
+                && s.nodes[aidx].cost == level
+                && s.nodes[aidx].previous == CLOSED {
+                vertex_heap.lower(mut s.tied, mut s.nodes, aidx)
             }
         }
     }

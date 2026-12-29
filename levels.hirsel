@@ -20,12 +20,18 @@ pkg type Levels {
     level: u64,
     // The low bits to leave out of a key.
     shift: u64,
-    // A bit for each slot that is not empty.
+    // A bit for each slot that is not empty. One word per base-64 digit (11 digits cover 64 bits).
     filled: Inline[u64, 11],
     heads: Inline[u32, 704],
 }
 
 pkg const NONE: u32 = 0xFFFF_FFFF
+
+// Head-slot back-pointers are encoded as HEAD_END - slot (704 slots in 0xFFFF_FD3F..0xFFFF_FFFE),
+// leaving all node indices < HEAD_MIN (0xFFFF_FC00) unambiguous.
+pkg const HEAD_END: u32 = 0xFFFF_FFFE
+
+pkg const HEAD_MIN: u32 = 0xFFFF_FC00
 
 const MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
@@ -54,7 +60,7 @@ pkg fn clear(mut later: Levels) noalloc {
     for digit in 0 .. 11u64 {
         while later.filled[digit] != 0 {
             let filled = later.filled[digit]
-            later.heads[64 * digit + int.widen(int.trailing_zeros(filled))] = NONE
+            later.heads[(digit << 6) | int.widen(int.trailing_zeros(filled))] = NONE
             later.filled[digit] = filled & (filled - 1)
         }
     }
@@ -65,65 +71,62 @@ pkg fn key(node: Node) -> u64 noalloc {
     int.wrapping_add(node.cost, node.rest)
 }
 
-fn slot(level: u64, key: u64) -> u64 noalloc {
-    let differs = key ^ level
-    if differs < 64 {
-        return key % 64
+/// Put a vertex whose already-shifted key is not before the level first in a list,
+/// writing its `next` and `back` links directly.
+pkg fn join_shifted(
+    mut later: Levels,
+    mut nodes: List[Node],
+    level: u64,
+    v: u32,
+    shifted_key: u64,
+) noalloc {
+    let differs = shifted_key ^ level
+    let slot = if differs < 64 {
+        let bucket = shifted_key & 63
+        later.filled[0] |= 1u64 << bucket
+        bucket
+    } else {
+        let digit: u64 = int.wrapping_sub(63, int.widen(int.leading_zeros(differs))) / 6
+        let bucket = (shifted_key >> (6 * digit)) & 63
+        later.filled[digit] |= 1u64 << bucket
+        (digit << 6) | bucket
     }
-    let digit: u64 = (63 - int.widen(int.leading_zeros(differs))) / 6
-    64 * digit + ((key >> (6 * digit)) & 63)
-}
-
-/// Put a vertex whose key is not before the level first in a list. The rest of the list starts at
-/// the result, which must become the next of its node, whose back must become NONE.
-pkg fn join(mut later: Levels, mut nodes: List[Node], v: u32, key: u64) -> u32 noalloc {
-    let slot = slot(later.level, key >> (later.shift & 63))
     let next = later.heads[slot]
     later.heads[slot] = v
-    later.filled[slot / 64] |= 1u64 << (slot % 64)
+    nodes[v].next = next
+    nodes[v].back = int.wrapping_sub(HEAD_END, int.truncate(slot))
     if next != NONE {
         nodes[next].back = v
     }
-    next
 }
 
-/// Remove a vertex that waits with this key.
-pkg fn leave(mut later: Levels, mut nodes: List[Node], v: u32, key: u64) noalloc {
+/// Remove a vertex from its bucket list in O(1) using its stored `back` link.
+pkg fn leave(mut later: Levels, mut nodes: List[Node], v: u32) noalloc {
     let next = nodes[v].next
     let back = nodes[v].back
     if next != NONE {
         nodes[next].back = back
     }
-    if back != NONE {
+    if back < HEAD_MIN {
         nodes[back].next = next
         return
     }
-    let slot = slot(later.level, key >> (later.shift & 63))
+    let slot: u64 = int.widen(int.wrapping_sub(HEAD_END, back))
     later.heads[slot] = next
     if next == NONE {
-        later.filled[slot / 64] &= ~(1u64 << (slot % 64))
+        later.filled[slot >> 6] &= ~(1u64 << (slot & 63))
     }
 }
 
-/// Move the level to the least key and take the list of its vertices. NONE if no vertex waits. More
-/// can come to wait at the level.
-pkg fn pull(mut later: Levels, mut nodes: List[Node]) -> u32 noalloc {
-    let lowest = later.filled[0]
-    if lowest != 0 {
-        let slot: u64 = int.widen(int.trailing_zeros(lowest))
-        later.filled[0] = lowest & (lowest - 1)
-        later.level = (later.level & ~63u64) | slot
-        let first = later.heads[slot]
-        later.heads[slot] = NONE
-        return first
-    }
+/// Move the level to the least key from higher digits (1..11) when `filled[0]` is zero.
+pkg fn pull_far(mut later: Levels, mut nodes: List[Node]) -> u32 noalloc {
     for digit in 1 .. 11u64 {
         let filled = later.filled[digit]
         if filled == 0 {
             continue
         }
         later.filled[digit] = filled & (filled - 1)
-        let slot = 64 * digit + int.widen(int.trailing_zeros(filled))
+        let slot = (digit << 6) | int.widen(int.trailing_zeros(filled))
         let list = later.heads[slot]
         later.heads[slot] = NONE
         return spread(mut later, mut nodes, list)
@@ -131,28 +134,42 @@ pkg fn pull(mut later: Levels, mut nodes: List[Node]) -> u32 noalloc {
     NONE
 }
 
+/// Move the level to the least key and take the list of its vertices. NONE if no vertex waits. More
+/// can come to wait at the level.
+pkg fn pull(mut later: Levels, mut nodes: List[Node]) -> u32 noalloc {
+    let filled0 = later.filled[0]
+    if filled0 != 0 {
+        let bucket: u64 = int.widen(int.trailing_zeros(filled0))
+        later.filled[0] = filled0 & (filled0 - 1)
+        later.level = (later.level & ~63u64) | bucket
+        let first = later.heads[bucket]
+        later.heads[bucket] = NONE
+        return first
+    }
+    pull_far(mut later, mut nodes)
+}
+
 // Vertices of a slot that the level reaches differ from it in lower digits only.
 fn spread(mut later: Levels, mut nodes: List[Node], list: u32) -> u32 noalloc {
     let mut least = MAX
     let mut v = list
     while v != NONE {
-        least = order.min(least, key(nodes[v]))
+        least = order.min(least, int.wrapping_add(nodes[v].cost, nodes[v].rest))
         v = nodes[v].next
     }
-    let level = least >> (later.shift & 63)
+    let shift = later.shift & 63
+    let level = least >> shift
     later.level = level
     let mut first = NONE
     v = list
     while v != NONE {
         let next = nodes[v].next
-        let key = key(nodes[v])
-        if key >> (later.shift & 63) == level {
+        let shifted = int.wrapping_add(nodes[v].cost, nodes[v].rest) >> shift
+        if shifted == level {
             nodes[v].next = first
             first = v
         } else {
-            let after = join(mut later, mut nodes, v, key)
-            nodes[v].next = after
-            nodes[v].back = NONE
+            join_shifted(mut later, mut nodes, level, v, shifted)
         }
         v = next
     }
