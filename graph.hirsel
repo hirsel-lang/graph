@@ -72,6 +72,59 @@ fn prefix_sums(mut counts: List[u32], start: u64, end: u64) noalloc {
     }
 }
 
+const SHORT_ROW: u32 = 8
+
+// For short directed rows, scatter once into their final slots and finish each in place.
+// Bound the degree so that even reverse input takes linear time. Counts start at index one
+// so their exclusive prefix becomes the end offsets as the slots fill.
+fn short_rows(n: u64, edges: List[Edge]) -> Option[Graph] {
+    let mut offsets = list.filled(n + 1, 0u32)
+    for e in edges {
+        if e.from >= n || e.to >= n {
+            return None
+        }
+        let count = offsets[e.from + 1]
+        if count == SHORT_ROW {
+            return None
+        }
+        offsets[e.from + 1] = count + 1
+    }
+    prefix_sums(mut offsets, 1, n + 1)
+    let mut to = list.filled(list.len(edges), 0u32)
+    let mut weight = list.filled(list.len(edges), 0u64)
+    for e in edges {
+        let at = offsets[e.from + 1]
+        to[at] = int.truncate(e.to)
+        weight[at] = e.weight
+        offsets[e.from + 1] = int.wrapping_add(at, 1)
+    }
+    let mut start = 0u64
+    for v in 0 .. n {
+        let end: u64 = int.widen(offsets[v + 1])
+        for i in start + 1 .. end {
+            let dest = to[i]
+            if to[i - 1] < dest {
+                continue
+            }
+            let cost = weight[i]
+            let mut j = i
+            while j > start {
+                let prior = to[j - 1]
+                if prior < dest || (prior == dest && weight[j - 1] <= cost) {
+                    break
+                }
+                to[j] = prior
+                weight[j] = weight[j - 1]
+                j -= 1
+            }
+            to[j] = dest
+            weight[j] = cost
+        }
+        start = end
+    }
+    Some(Graph(direction: Directed, offsets: take offsets, to: take to, weight: take weight))
+}
+
 // Stable radix passes over both endpoints, least significant digit first. A digit has at most
 // 11 bits, so its counters stay in the nearest cache whatever the size of the graph.
 fn construct(
@@ -91,6 +144,11 @@ fn construct(
         return Error(ArcLimit)
     }
     let both = direction == Undirected
+    if !both && !merge && n_edges >= n && n_edges <= int.widen(SHORT_ROW) * n {
+        if let Some(take g) = short_rows(n, edges) {
+            return Ok(take g)
+        }
+    }
     let bits: u64 = 64 - int.widen(int.leading_zeros(n | 1))
     let digits = (bits + 10) / 11
     let width = (bits + digits - 1) / digits
@@ -492,6 +550,20 @@ pub fn arc_count(g: Graph) -> u64 noalloc {
 
 pub fn is_directed(g: Graph) -> bool noalloc {
     g.direction == Directed
+}
+
+pkg scoped type Columns {
+    offsets: View[List[u32]],
+    to: View[List[u32]],
+    weight: View[List[u64]],
+}
+
+pkg fn columns(g: Graph) -> Columns in g noalloc {
+    Columns(
+        offsets: list.slice(g.offsets, 0, list.len(g.offsets)),
+        to: list.slice(g.to, 0, list.len(g.to)),
+        weight: list.slice(g.weight, 0, list.len(g.weight)),
+    )
 }
 
 pub fn neighbors(g: Graph, v: u64) -> Result[Neighbors, GraphError] in g noalloc {

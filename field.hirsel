@@ -101,13 +101,16 @@ fn out_rows(g: graph.Graph) -> Result[Rows, graph.GraphError] {
     let n = graph.vertex_count(g)
     let mut rows: List[Row] = list.with_capacity(n)
     let mut links: List[Link] = list.with_capacity(graph.arc_count(g))
+    let arcs = graph.columns(g)
+    let mut at = 0u64
     for v in 0 .. n {
         let start = list.len(links)
-        let arcs = graph.neighbors(g, v)?
+        let end: u64 = int.widen(arcs.offsets[v + 1])
         let mut last = NONE
-        for i in 0 .. list.len(arcs.to) {
-            let to = arcs.to[i]
-            let cost = arcs.weight[i]
+        while at < end {
+            let to = arcs.to[at]
+            let cost = arcs.weight[at]
+            at += 1
             if cost == 0 || cost > MOST {
                 return Error(InvalidCost(cost))
             }

@@ -812,5 +812,71 @@ fn multi_digit_and_direct_builds_match_exact_csr() -> Result[(), String] {
         }
         assert(e3 == graph.ArcLimit)
     }
+    interleaved_rows_and_late_disorder_match_sorted_edges()
+}
+
+fn interleaved_rows_and_late_disorder_match_sorted_edges() -> Result[(), String] {
+    for n in [7u64, 64u64, 4097u64, 65537u64] {
+        let middle = n / 2
+        let target = n - 1
+        let mut edges: List[graph.Edge] = list.new()
+        for (to, cost) in [(0u64, 1u64), (middle, 2u64), (target, 7u64)] {
+            for v in 1 .. target {
+                if v != middle - 1 {
+                    list.push(mut edges, w(v, to, cost))
+                }
+            }
+        }
+        for (
+            count,
+            to,
+            least,
+        ) in [(0u64, 0u64, 9u64), (5u64, 0u64, 9u64), (5u64, target, 4u64), (6u64, target, 4u64)] {
+            let mut input = clone(edges)
+            for i in 0 .. count {
+                list.push(mut input, w(1, to, least + (count - 1 - i)))
+            }
+            let g = fixture(n, Directed, input)
+            let Ok(f) = graph.field.build(g, target) else {
+                return Error("valid field refused")
+            }
+            list.sort_ordered(mut input)
+            let mut at = 0u64
+            for v in 0 .. n {
+                let Ok(row) = graph.neighbors(g, v) else {
+                    return Error("valid vertex refused")
+                }
+                for j in 0 .. list.len(row.to) {
+                    assert(input[at] == w(v, int.widen(row.to[j]), row.weight[j]))
+                    at += 1
+                }
+                if v == target {
+                    assert(graph.field.distance(f, v) == Some(0))
+                    assert(graph.field.next(f, v) == None)
+                } else if v == 0 || v == middle - 1 {
+                    assert(graph.field.distance(f, v) == None)
+                    assert(graph.field.next(f, v) == None)
+                } else {
+                    let cost = if v == 1 && to == target {
+                        4u64
+                    } else {
+                        7u64
+                    }
+                    assert(graph.field.distance(f, v) == Some(cost))
+                    assert(graph.field.next(f, v) == Some(target))
+                }
+            }
+            assert(at == list.len(input))
+        }
+        let limits = graph.Limits(max_vertices: n, max_arcs: list.len(edges) + 1)
+        for bad in [w(n, 0, 1), w(0, n, 1)] {
+            let mut invalid = clone(edges)
+            list.push(mut invalid, bad)
+            let Error(reason) = graph.build(n, Directed, invalid, limits) else {
+                return Error("invalid endpoint accepted")
+            }
+            assert(reason == graph.InvalidVertex(n))
+        }
+    }
     Ok(())
 }
