@@ -102,10 +102,11 @@ fn insert(mut r: Rows, from: u32, to: u32, cost: u32) {
     r.rows[from].size = row.size + 1
 }
 
-fn out_rows(g: graph.Graph) -> Result[Rows, graph.GraphError] {
+fn out_rows(g: graph.Graph, mut incoming: List[Row]) -> Result[Rows, graph.GraphError] {
     let n = graph.vertex_count(g)
     let mut rows: List[Row] = list.with_capacity(n)
     let mut links: List[Link] = list.with_capacity(graph.arc_count(g))
+    let directed = !list.is_empty(incoming)
     let arcs = graph.columns(g)
     let mut at = 0u64
     for v in 0 .. n {
@@ -122,6 +123,9 @@ fn out_rows(g: graph.Graph) -> Result[Rows, graph.GraphError] {
             // The cheapest of parallel arcs comes first. A loop is on no cheapest path.
             if to != last && int.widen(to) != v {
                 list.push(mut links, Link(to, cost: int.truncate(cost)))
+                if directed {
+                    incoming[to].room += 1
+                }
             }
             last = to
         }
@@ -131,24 +135,41 @@ fn out_rows(g: graph.Graph) -> Result[Rows, graph.GraphError] {
     Ok(Rows(rows: take rows, links: take links))
 }
 
-fn turned(out: Rows) -> Rows {
-    let n = list.len(out.rows)
-    let mut rows = list.filled(n, Row(start: 0, size: 0, room: 0))
-    for link in out.links {
-        rows[link.to].room += 1
+fn empty_rows(n: u64) -> List[Row] {
+    list.filled(n, Row(start: 0, size: 0, room: 0))
+}
+
+// Each row begins at its exclusive end. Inserting in reverse order moves start to the
+// beginning of the row and leaves the links in their original order.
+fn ends(mut rows: List[Row]) noalloc {
+    let mut end = 0u64
+    for v in 0 .. list.len(rows) {
+        let room = rows[v].room
+        end += int.widen(room)
+        rows[v] = Row(start: end, size: room, room)
     }
-    let mut start = 0u64
-    for v in 0 .. n {
-        rows[v].start = start
-        start += int.widen(rows[v].room)
-    }
-    let mut links = list.filled(start, Link(to: 0, cost: 0))
-    let top: u32 = int.narrow(n)
-    for v in 0 .. top {
-        for link in row(out, v) {
-            let at = rows[link.to]
-            links[at.start + int.widen(at.size)] = Link(to: v, cost: link.cost)
-            rows[link.to].size = at.size + 1
+}
+
+fn prepend(mut rows: List[Row], mut links: List[Link], v: u32, link: Link) noalloc {
+    let at = rows[v].start - 1
+    links[at] = link
+    rows[v].start = at
+}
+
+// Newly constructed outgoing rows are packed and have no holes.
+fn turned(out: Rows, take counts: List[Row]) -> Rows {
+    let mut rows = take counts
+    ends(mut rows)
+    let mut links = list.filled(list.len(out.links), Link(to: 0, cost: 0))
+    let mut v: u32 = int.narrow(list.len(out.rows))
+    let mut i = list.len(out.links)
+    while v > 0 {
+        v -= 1
+        let begin = out.rows[v].start
+        while i > begin {
+            i -= 1
+            let link = out.links[i]
+            prepend(mut rows, mut links, link.to, Link(to: v, cost: link.cost))
         }
     }
     Rows(rows: take rows, links: take links)
@@ -161,12 +182,31 @@ pub fn build(g: graph.Graph, target: u64) -> Result[Field, graph.GraphError] {
     if target >= n {
         return Error(InvalidVertex(target))
     }
-    let out = out_rows(g)?
+    let mut incoming = if graph.is_directed(g) {
+        empty_rows(n)
+    } else {
+        list.new()
+    }
+    let out = out_rows(g, mut incoming)?
     let into = if graph.is_directed(g) {
-        Some(turned(out))
+        Some(turned(out, take incoming))
     } else {
         None
     }
+    Ok(make(take out, take into, target, option.unwrap_or(graph.bucket_shift(g), 0), Buckets))
+}
+
+// Higher and Lower mean every arc points to a higher or a lower vertex ID, respectively.
+type Initial = Buckets | Higher | Lower
+
+fn make(
+    take out: Rows,
+    take into: Option[Rows],
+    target: u64,
+    shift: u64,
+    initial: Initial,
+) -> Field {
+    let n = list.len(out.rows)
     let mut f = Field(
         target: int.truncate(target),
         out: take out,
@@ -175,11 +215,103 @@ pub fn build(g: graph.Graph, target: u64) -> Result[Field, graph.GraphError] {
         hop: list.filled(n, NONE),
         later: graph.later(),
         near: list.new(),
-        shift: option.unwrap_or(graph.bucket_shift(g), 0),
+        shift,
         work: Work(settled: 0, scanned: 0, rebuilt: 0),
     )
-    rebuild(mut f)
-    Ok(take f)
+    match initial {
+        Buckets => start(mut f),
+        Higher => ordered_start(mut f, true),
+        Lower => ordered_start(mut f, false),
+    }
+    take f
+}
+
+/// Build a field from edges with the same limits, errors and routes as graph.build followed by
+/// build. If vertex IDs already give a topological order, initial distances can be found without
+/// queueing any vertices. Work reports the actual arcs scanned and vertices dequeued.
+pub fn from_edges(
+    n: u64,
+    direction: graph.Direction,
+    edges: List[graph.Edge],
+    limits: graph.Limits,
+    target: u64,
+) -> Result[Field, graph.GraphError] {
+    graph.check_limits(n, list.len(edges), limits)?
+    if direction == Directed && target < n && !list.is_empty(edges) {
+        if let Some(take f) = directed_rows(n, edges, target) {
+            return Ok(take f)
+        }
+    }
+    let g = graph.build(n, direction, edges, limits)?
+    build(g, target)
+}
+
+fn link_sample(out: Rows, i: u64) -> (u64, u32) noalloc {
+    let link = out.links[i]
+    (int.widen(link.cost), out.rows[link.to].size)
+}
+
+// Inspect endpoints and costs before allocating vertex arrays. Leave refusals to the canonical
+// builder so they keep their original order, including for invalid costs on parallel arcs.
+fn initial_order(n: u64, edges: List[graph.Edge]) -> Option[Initial] noalloc {
+    let mut higher = true
+    let mut lower = true
+    for edge in edges {
+        if edge.from >= n
+            || edge.to >= n
+            || edge.from == edge.to
+            || edge.weight == 0
+            || edge.weight > MOST {
+            return None
+        }
+        if edge.from < edge.to {
+            lower = false
+        } else {
+            higher = false
+        }
+    }
+    Some(
+        if higher {
+            Higher
+        } else if lower {
+            Lower
+        } else {
+            Buckets
+        },
+    )
+}
+
+// If each source visits distinct destinations in increasing order, its final row can be
+// constructed without materializing another graph. Any other input uses the canonical builder.
+fn directed_rows(n: u64, edges: List[graph.Edge], target: u64) -> Option[Field] {
+    let Some(initial) = initial_order(n, edges) else {
+        return None
+    }
+    let mut rows = empty_rows(n)
+    let mut incoming = empty_rows(n)
+    for edge in edges {
+        // During counting, size is the least allowed next destination.
+        let to: u32 = int.truncate(edge.to)
+        let at = rows[edge.from]
+        if to < at.size {
+            return None
+        }
+        rows[edge.from] = Row(start: 0, size: to + 1, room: at.room + 1)
+        incoming[edge.to].room += 1
+    }
+    ends(mut rows)
+    let mut links = list.filled(list.len(edges), Link(to: 0, cost: 0))
+    let mut i = list.len(edges)
+    while i > 0 {
+        i -= 1
+        let edge = edges[i]
+        let link = Link(to: int.truncate(edge.to), cost: int.truncate(edge.weight))
+        prepend(mut rows, mut links, int.truncate(edge.from), link)
+    }
+    let out = Rows(rows: take rows, links: take links)
+    let into = turned(out, take incoming)
+    let shift = graph.choose_shift(out, list.len(out.links), link_sample)
+    Some(make(take out, Some(take into), target, option.unwrap_or(shift, 0), initial))
 }
 
 /// Move the target and find all distances again.
@@ -223,7 +355,36 @@ fn rebuild(mut f: Field) {
     let n = list.len(f.hop)
     list.fill_slice(mut f.distance, 0, n, MAX)
     list.fill_slice(mut f.hop, 0, n, NONE)
+    start(mut f)
+}
+
+// Every arc goes to a higher ID, or every arc goes to a lower one. Visit vertices in reverse
+// topological order, starting at the target. An edit may break this property, so this is only
+// used at construction. No vertex is taken from a queue here.
+fn ordered_start(mut f: Field, forward: bool) {
+    let n = list.len(f.hop)
+    f.distance[f.target] = 0
     f.work.rebuilt += n
+    let mut v: u64 = int.widen(f.target)
+    let stop = if forward {
+        0u64
+    } else {
+        n - 1
+    }
+    while v != stop {
+        v = if forward {
+            v - 1
+        } else {
+            v + 1
+        }
+        let way = look(f.out, f.distance, int.truncate(v), mut f.work)
+        f.distance[v] = way.cost
+        f.hop[v] = way.hop
+    }
+}
+
+fn start(mut f: Field) {
+    f.work.rebuilt += list.len(f.hop)
     f.distance[f.target] = 0
     list.push(mut f.near, f.target)
     settle_all(mut f, f.shift, false)
@@ -315,10 +476,11 @@ type Way {
 
 // The best way on from a vertex by the distances of its neighbors.
 fn look(out: Rows, distance: List[u64], v: u32, mut work: Work) -> Way noalloc {
-    let links = row(out, v)
-    work.scanned += list.len(links)
+    let r = out.rows[v]
+    work.scanned += int.widen(r.size)
     let mut best = Way(cost: MAX, hop: NONE)
-    for link in links {
+    for i in r.start .. r.start + int.widen(r.size) {
+        let link = out.links[i]
         let rest = distance[link.to]
         if rest == MAX {
             continue

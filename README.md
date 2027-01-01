@@ -89,6 +89,7 @@ vertex on the way there, while arcs change.
 | Operation | Contract |
 |---|---|
 | `build(g, target)` | Copies the arcs and finds all distances. Weights must be from 1 to 2^32 - 1, or it returns `InvalidCost`. The cheapest of parallel arcs counts. |
+| `from_edges(n, direction, edges, limits, target)` | Finds the same routes with the same limits and errors as `graph.build` followed by `field.build`. Use this when you only need the field. |
 | `repair(mut f, edits)` | Applies `Edit(from, to, cost)` in order and corrects the field. `Some(cost)` sets the cost of an arc and `None` removes the arc. In an undirected graph, an edit sets both arcs of an edge. An invalid edit changes nothing. |
 | `repair_one(mut f, edit)` | Applies one edit with the same guarantees as `repair` without constructing an edit list. |
 | `retarget(mut f, target)` | Moves the target and finds all distances again. |
@@ -96,6 +97,12 @@ vertex on the way there, while arcs change.
 | `next(f, v)` | The lowest neighbor on a cheapest path, or `None` at the target and without a path. |
 | `target(f)` | The current target. |
 | `work(f)` | Vertices `settled`, arcs `scanned` and distances `rebuilt` since the build began. |
+
+For directed input without loops, `from_edges` can place arcs directly in the
+field when each source lists destinations in strictly increasing order. When
+every arc also points to a higher ID, or every arc points to a lower one,
+the initial solve needs no queue. The `settled` counter counts dequeued vertices,
+so it is zero for that solve. Edits and retargeting can still use any arcs.
 
 After any sequence of edits, distances and next vertices equal those of a new
 build. A repair discards the vertices that have lost their last cheapest path,

@@ -73,6 +73,132 @@ fn matrix_edges(n: u64, both: bool, costs: List[u64]) -> List[graph.Edge] {
 const MOST: u64 = 0xFFFF_FFFF
 
 @test
+fn fields_from_edges_match_full_relaxation_after_edits() -> Result[(), String] {
+    let mut seed = 7983u64
+    for round in 0u64 .. 1200 {
+        let n = 3 + roll(mut seed, 12)
+        let kind = round % 4
+        let both = kind == 3
+        let direction = if both {
+            graph.Undirected
+        } else {
+            graph.Directed
+        }
+        let target = roll(mut seed, n)
+        let mut edges: List[graph.Edge] = list.new()
+        let mut costs = list.filled(n * n, 0u64)
+        // Interleave distinct sources. Test each topological order, cycles and undirected arcs.
+        for to in 0 .. n {
+            for from in 0 .. n {
+                if from == to
+                    || (kind == 0 && from > to)
+                    || (kind == 1 && from < to)
+                    || (both && from > to)
+                    || roll(mut seed, 3) == 0 {
+                    continue
+                }
+                let cost = if roll(mut seed, 8) == 0 {
+                    MOST
+                } else {
+                    1 + roll(mut seed, 3)
+                }
+                list.push(mut edges, w(from, to, cost))
+                costs[from * n + to] = cost
+                if both {
+                    costs[to * n + from] = cost
+                }
+            }
+        }
+        let limits = graph.Limits(max_vertices: n, max_arcs: 2 * list.len(edges))
+        let Ok(take mut f) = graph.field.from_edges(n, direction, edges, limits, target) else {
+            return Error("valid edges refused")
+        }
+        let Ok(reference) = graph.field.build(fixture(n, direction, edges), target) else {
+            return Error("reference refused")
+        }
+        assert(same(n, f, reference) && matches(f, expected_field(n, costs, target)))
+        if kind < 2 && !list.is_empty(edges) {
+            assert(graph.field.work(f).settled == 0 && graph.field.work(f).rebuilt == n)
+        }
+        // Break any original topological order, then use the general solver again.
+        for edit in [
+            graph.field.Edit(from: 0, to: n - 1, cost: Some(1)),
+            graph.field.Edit(from: n - 1, to: 0, cost: Some(2)),
+            graph.field.Edit(from: n - 1, to: 0, cost: None),
+        ] {
+            assert(graph.field.repair_one(mut f, edit) == Ok(()))
+            costs[edit.from * n + edit.to] = option.unwrap_or(edit.cost, 0)
+            if both {
+                costs[edit.to * n + edit.from] = option.unwrap_or(edit.cost, 0)
+            }
+            assert(matches(f, expected_field(n, costs, target)))
+        }
+        let other = (target + 1) % n
+        assert(graph.field.retarget(mut f, other) == Ok(()))
+        assert(matches(f, expected_field(n, costs, other)))
+    }
+    Ok(())
+}
+
+@test
+fn fields_from_edges_preserve_ties_parallel_arcs_and_refusal_order() -> Result[(), String] {
+    let limits = graph.Limits(max_vertices: 4, max_arcs: 8)
+    let edges: List[graph.Edge] = [e(0, 2), w(0, 1, 5), e(0, 1), e(1, 3), e(2, 3)]
+    let Ok(take mut f) = graph.field.from_edges(4, Directed, edges, limits, 3) else {
+        return Error("unordered multigraph refused")
+    }
+    assert(graph.field.distance(f, 0) == Some(2) && graph.field.next(f, 0) == Some(1))
+    let remove = graph.field.Edit(from: 0, to: 1, cost: None)
+    let bad = graph.field.Edit(from: 1, to: 2, cost: Some(0))
+    let before = graph.field.work(f)
+    assert(graph.field.repair(mut f, [remove, bad]) == Error(graph.InvalidCost(0)))
+    assert(graph.field.work(f) == before && graph.field.next(f, 0) == Some(1))
+    assert(graph.field.repair_one(mut f, remove) == Ok(()))
+    assert(graph.field.next(f, 0) == Some(2))
+    let parallel: List[graph.Edge] = [w(0, 1, 9), e(0, 1), e(0, 2), e(1, 3), e(2, 3)]
+    let Ok(tied) = graph.field.from_edges(4, Directed, parallel, limits, 3) else {
+        return Error("parallel edges refused")
+    }
+    assert(graph.field.distance(tied, 0) == Some(2) && graph.field.next(tied, 0) == Some(1))
+    let widest = graph.Limits(max_vertices: MAX, max_arcs: MAX)
+    let Error(VertexLimit) = graph.field.from_edges(MOST + 1, Directed, [], widest, 0) else {
+        return Error("representation ceiling lost")
+    }
+    let narrow = graph.Limits(max_vertices: 4, max_arcs: 1)
+    let Error(VertexLimit) = graph.field.from_edges(5, Directed, edges, narrow, 3) else {
+        return Error("vertex limit lost")
+    }
+    let Error(ArcLimit) = graph.field.from_edges(4, Directed, edges, narrow, 3) else {
+        return Error("arc limit lost")
+    }
+    let Error(ArcLimit) = graph.field.from_edges(2, Undirected, [e(0, 1)], narrow, 0) else {
+        return Error("missing reverse arc charge")
+    }
+    let Error(
+        InvalidVertex(7),
+    ) = graph.field.from_edges(4, Directed, [w(1, 2, 0), e(7, 0)], limits, 8) else {
+        return Error("bad endpoint must precede target and cost")
+    }
+    let Error(
+        InvalidVertex(8),
+    ) = graph.field.from_edges(4, Directed, [w(1, 2, 0)], limits, 8) else {
+        return Error("bad target must precede cost")
+    }
+    let Error(
+        InvalidCost(0),
+    ) = graph.field.from_edges(4, Directed, [w(1, 2, MOST + 1), w(0, 0, 0)], limits, 3) else {
+        return Error("the first invalid cost is in canonical row order")
+    }
+    let Error(
+        InvalidCost(cost),
+    ) = graph.field.from_edges(4, Directed, [e(0, 1), w(0, 1, MOST + 1)], limits, 3) else {
+        return Error("oversized parallel cost accepted")
+    }
+    assert(cost == MOST + 1)
+    Ok(())
+}
+
+@test
 fn repaired_single_edits_keep_canonical_hops_until_the_last_path_is_lost() -> Result[(), String] {
     for cost in [1u64, 127u64, 16383u64, MOST] {
         let n = 12u64

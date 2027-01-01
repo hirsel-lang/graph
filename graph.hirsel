@@ -125,6 +125,16 @@ fn short_rows(n: u64, edges: List[Edge]) -> Option[Graph] {
     Some(Graph(direction: Directed, offsets: take offsets, to: take to, weight: take weight))
 }
 
+pkg fn check_limits(n: u64, count: u64, limits: Limits) -> Result[(), GraphError] noalloc {
+    if n > limits.max_vertices || n > MAX32 {
+        return Error(VertexLimit)
+    }
+    if count > limits.max_arcs || count > MAX32 {
+        return Error(ArcLimit)
+    }
+    Ok(())
+}
+
 // Stable radix passes over both endpoints, least significant digit first. A digit has at most
 // 11 bits, so its counters stay in the nearest cache whatever the size of the graph.
 fn construct(
@@ -134,15 +144,10 @@ fn construct(
     limits: Limits,
     merge: bool,
 ) -> Result[Graph, GraphError] {
-    if n > limits.max_vertices || n > MAX32 {
-        return Error(VertexLimit)
-    }
-    let most = order.min(limits.max_arcs, MAX32)
     let n_edges = list.len(edges)
+    check_limits(n, n_edges, limits)?
+    let most = order.min(limits.max_arcs, MAX32)
     let mut size = n_edges
-    if size > most {
-        return Error(ArcLimit)
-    }
     let both = direction == Undirected
     if !both && !merge && n_edges >= n && n_edges <= int.widen(SHORT_ROW) * n {
         if let Some(take g) = short_rows(n, edges) {
@@ -1185,7 +1190,19 @@ pkg fn advance(mut later: Later, mut near: List[u32], distance: List[u64], shift
 // stay within one. Light arcs may join most vertices, so a usual weight is at most 8 times the
 // least. None if one of the weights is zero.
 pkg fn bucket_shift(g: Graph) -> Option[u64] {
-    let arcs = list.len(g.to)
+    choose_shift(g, list.len(g.to), arc_sample)
+}
+
+fn arc_sample(g: Graph, i: u64) -> (u64, u32) noalloc {
+    let v = g.to[i]
+    (g.weight[i], g.offsets[int.widen(v) + 1] - g.offsets[v])
+}
+
+pkg fn choose_shift[T](
+    data: T,
+    arcs: u64,
+    sample: fn(T, u64) -> (u64, u32) noalloc,
+) -> Option[u64] {
     let step = arcs / 16 + 1
     let mut weights = 0u64
     let mut least = 64u64
@@ -1193,12 +1210,11 @@ pkg fn bucket_shift(g: Graph) -> Option[u64] {
     let mut count = 0u64
     let mut i = 0u64
     while i < arcs {
-        if g.weight[i] == 0 {
+        let (weight, degree) = sample(data, i)
+        if weight == 0 {
             return None
         }
-        let v = g.to[i]
-        let degree = g.offsets[int.widen(v) + 1] - g.offsets[v]
-        let bits: u64 = 64 - int.widen(int.leading_zeros(g.weight[i]))
+        let bits: u64 = 64 - int.widen(int.leading_zeros(weight))
         weights += bits
         least = order.min(least, bits)
         degrees += 32 - int.widen(int.leading_zeros(degree))
