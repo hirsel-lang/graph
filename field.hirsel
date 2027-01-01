@@ -338,6 +338,8 @@ pub fn repair(mut f: Field, edits: List[Edit]) -> Result[(), graph.GraphError] {
     }
     // Vertices to look at again once the distances that are too low are gone.
     let mut again: List[u32] = list.new()
+    let only = list.len(edits) == 1 && !option.is_none(f.into)
+    let mut pending = false
     for edit in edits {
         if edit.from == edit.to {
             continue
@@ -345,17 +347,20 @@ pub fn repair(mut f: Field, edits: List[Edit]) -> Result[(), graph.GraphError] {
         let from: u32 = int.truncate(edit.from)
         let to: u32 = int.truncate(edit.to)
         let cost: u32 = int.truncate(option.unwrap_or(edit.cost, 0))
-        change(mut f, from, to, cost, mut again)
-        if option.is_none(f.into) {
-            change(mut f, to, from, cost, mut again)
+        if change(mut f, from, to, cost, mut again, only) {
+            pending = true
+        }
+        if option.is_none(f.into) && change(mut f, to, from, cost, mut again, false) {
+            pending = true
         }
     }
-    if !withdraw(mut f, mut again) {
+    if pending && !withdraw(mut f, mut again) {
         f.later = graph.later()
         list.clear(mut f.near)
         rebuild(mut f)
         return Ok(())
     }
+    let mut improved = false
     for v in again {
         if v == f.target {
             continue
@@ -364,28 +369,37 @@ pub fn repair(mut f: Field, edits: List[Edit]) -> Result[(), graph.GraphError] {
         if way.cost < f.distance[v] {
             f.distance[v] = way.cost
             graph.wait(mut f.later, v, way.cost)
+            improved = true
         }
         if way.cost == f.distance[v] {
             f.hop[v] = way.hop
         }
     }
-    settle_all(mut f, 0)
+    if improved {
+        settle_all(mut f, 0)
+    }
     Ok(())
 }
 
-fn change(mut f: Field, from: u32, to: u32, cost: u32, mut again: List[u32]) {
+fn change(mut f: Field, from: u32, to: u32, cost: u32, mut again: List[u32], only: bool) -> bool {
     let old = put(mut f.out, from, to, cost, mut f.work.scanned)
     if let Some(mut into) = f.into {
         let _ = put(mut into, to, from, cost, mut f.work.scanned)
     }
     if old == cost {
-        return
+        return false
     }
     if cost != 0 && (old == 0 || cost < old) {
         list.push(mut again, from)
     } else if f.hop[from] == to {
+        // A single directed change starts the withdrawal in its own bucket.
+        if only {
+            f.later.bucket = f.distance[from]
+        }
         graph.wait(mut f.later, from, f.distance[from])
+        return true
     }
+    false
 }
 
 // Discard the distance of each vertex that no neighbor supports any more. In order of the old
