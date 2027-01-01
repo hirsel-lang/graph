@@ -75,7 +75,7 @@ const MOST: u64 = 0xFFFF_FFFF
 @test
 fn fields_from_edges_match_full_relaxation_after_edits() -> Result[(), String] {
     let mut seed = 7983u64
-    for round in 0u64 .. 1200 {
+    for round in 0u64 .. 1600 {
         let n = 3 + roll(mut seed, 12)
         let kind = round % 4
         let both = kind == 3
@@ -94,7 +94,8 @@ fn fields_from_edges_match_full_relaxation_after_edits() -> Result[(), String] {
                     || (kind == 0 && from > to)
                     || (kind == 1 && from < to)
                     || (both && from > to)
-                    || roll(mut seed, 3) == 0 {
+                    || roll(mut seed, 3) == 0
+                    || (round >= 1200 && roll(mut seed, n) != 0) {
                     continue
                 }
                 let cost = if roll(mut seed, 8) == 0 {
@@ -118,7 +119,13 @@ fn fields_from_edges_match_full_relaxation_after_edits() -> Result[(), String] {
         }
         assert(same(n, f, reference) && matches(f, expected_field(n, costs, target)))
         if kind < 2 && !list.is_empty(edges) {
-            assert(graph.field.work(f).settled == 0 && graph.field.work(f).rebuilt == n)
+            let mut scanned = 0u64
+            for edge in edges {
+                if (kind == 0 && edge.from < target) || (kind == 1 && edge.from > target) {
+                    scanned += 1
+                }
+            }
+            assert(graph.field.work(f) == graph.field.Work(settled: 0, scanned, rebuilt: n))
         }
         // Break any original topological order, then use the general solver again.
         for edit in [

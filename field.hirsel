@@ -156,14 +156,14 @@ fn prepend(mut rows: List[Row], mut links: List[Link], v: u32, link: Link) noall
     rows[v].start = at
 }
 
-// Newly constructed outgoing rows are packed and have no holes.
-fn turned(out: Rows, take counts: List[Row]) -> Rows {
+// Prepare reverse rows from packed outgoing rows. Leave the prefix for the ordered solver.
+fn turned(out: Rows, take counts: List[Row], first: u32) -> Rows {
     let mut rows = take counts
     ends(mut rows)
     let mut links = list.filled(list.len(out.links), Link(to: 0, cost: 0))
     let mut v: u32 = int.narrow(list.len(out.rows))
     let mut i = list.len(out.links)
-    while v > 0 {
+    while v > first {
         v -= 1
         let begin = out.rows[v].start
         while i > begin {
@@ -189,7 +189,7 @@ pub fn build(g: graph.Graph, target: u64) -> Result[Field, graph.GraphError] {
     }
     let out = out_rows(g, mut incoming)?
     let into = if graph.is_directed(g) {
-        Some(turned(out, take incoming))
+        Some(turned(out, take incoming, 0))
     } else {
         None
     }
@@ -220,8 +220,19 @@ fn make(
     )
     match initial {
         Buckets => start(mut f),
-        Higher => ordered_start(mut f, true),
-        Lower => ordered_start(mut f, false),
+        Higher => {
+            if let Some(mut incoming) = f.into {
+                let scanned = turn_and_solve(
+                    f.out,
+                    mut incoming,
+                    f.target,
+                    mut f.distance,
+                    mut f.hop,
+                )
+                f.work = Work(settled: 0, scanned, rebuilt: n)
+            }
+        },
+        Lower => lower_start(mut f),
     }
     take f
 }
@@ -257,16 +268,18 @@ fn initial_order(n: u64, edges: List[graph.Edge]) -> Option[Initial] noalloc {
     let mut higher = true
     let mut lower = true
     for edge in edges {
-        if edge.from >= n
-            || edge.to >= n
-            || edge.from == edge.to
-            || edge.weight == 0
-            || edge.weight > MOST {
+        if edge.weight == 0 || edge.weight > MOST {
             return None
         }
         if edge.from < edge.to {
+            if edge.to >= n {
+                return None
+            }
             lower = false
         } else {
+            if edge.from >= n || edge.from == edge.to {
+                return None
+            }
             higher = false
         }
     }
@@ -309,7 +322,11 @@ fn directed_rows(n: u64, edges: List[graph.Edge], target: u64) -> Option[Field] 
         prepend(mut rows, mut links, int.truncate(edge.from), link)
     }
     let out = Rows(rows: take rows, links: take links)
-    let into = turned(out, take incoming)
+    let first = match initial {
+        Higher => int.truncate(target),
+        Lower | Buckets => 0u32,
+    }
+    let into = turned(out, take incoming, first)
     let shift = graph.choose_shift(out, list.len(out.links), link_sample)
     Some(make(take out, Some(take into), target, option.unwrap_or(shift, 0), initial))
 }
@@ -358,25 +375,47 @@ fn rebuild(mut f: Field) {
     start(mut f)
 }
 
-// Every arc goes to a higher ID, or every arc goes to a lower one. Visit vertices in reverse
-// topological order, starting at the target. An edit may break this property, so this is only
-// used at construction. No vertex is taken from a queue here.
-fn ordered_start(mut f: Field, forward: bool) {
+// For arcs to higher IDs, reverse insertion visits destinations at their final distances.
+// Only rows below the target need a path search.
+fn turn_and_solve(
+    out: Rows,
+    mut into: Rows,
+    target: u32,
+    mut distance: List[u64],
+    mut hop: List[u32],
+) -> u64 noalloc {
+    let scanned = out.rows[target].start
+    let mut v = target
+    let mut i = scanned
+    distance[target] = 0
+    while v > 0 {
+        v -= 1
+        let begin = out.rows[v].start
+        let mut best = Way(cost: MAX, hop: NONE)
+        while i > begin {
+            i -= 1
+            let link = out.links[i]
+            prepend(mut into.rows, mut into.links, link.to, Link(to: v, cost: link.cost))
+            let rest = distance[link.to]
+            if rest != MAX {
+                let cost = rest + int.widen(link.cost)
+                // Destinations arrive in descending order. The last tie has the lowest ID.
+                if cost <= best.cost {
+                    best = Way(cost, hop: link.to)
+                }
+            }
+        }
+        distance[v] = best.cost
+        hop[v] = best.hop
+    }
+    scanned
+}
+
+fn lower_start(mut f: Field) {
     let n = list.len(f.hop)
     f.distance[f.target] = 0
     f.work.rebuilt += n
-    let mut v: u64 = int.widen(f.target)
-    let stop = if forward {
-        0u64
-    } else {
-        n - 1
-    }
-    while v != stop {
-        v = if forward {
-            v - 1
-        } else {
-            v + 1
-        }
+    for v in int.widen(f.target) + 1u64 .. n {
         let way = look(f.out, f.distance, int.truncate(v), mut f.work)
         f.distance[v] = way.cost
         f.hop[v] = way.hop
