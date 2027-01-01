@@ -46,7 +46,7 @@ pub opaque type Field {
     // The vertices to settle, by distance. Those of the current bucket are near.
     later: graph.Later,
     near: List[u32],
-    // The width of the buckets of a rebuild. A repair has one distance in each.
+    // Low distance bits omitted when settling a rebuild.
     shift: u64,
     work: Work,
 }
@@ -84,6 +84,12 @@ fn put(mut r: Rows, from: u32, to: u32, cost: u32, mut scanned: u64) -> u32 {
     if cost == 0 {
         return 0
     }
+    insert(mut r, from, to, cost)
+    0
+}
+
+fn insert(mut r: Rows, from: u32, to: u32, cost: u32) {
+    let row = r.rows[from]
     if row.size == row.room {
         let start = list.len(r.links)
         let room = 2 * row.size + 2
@@ -94,7 +100,6 @@ fn put(mut r: Rows, from: u32, to: u32, cost: u32, mut scanned: u64) -> u32 {
     let row = r.rows[from]
     r.links[row.start + int.widen(row.size)] = Link(to, cost)
     r.rows[from].size = row.size + 1
-    0
 }
 
 fn out_rows(g: graph.Graph) -> Result[Rows, graph.GraphError] {
@@ -221,14 +226,23 @@ fn rebuild(mut f: Field) {
     f.work.rebuilt += n
     f.distance[f.target] = 0
     list.push(mut f.near, f.target)
-    settle_all(mut f, f.shift)
+    settle_all(mut f, f.shift, false)
 }
 
-fn settle_all(mut f: Field, shift: u64) {
+fn settle_all(mut f: Field, shift: u64, repair: bool) {
     match f.into {
         Some(
             into,
-        ) => settle(into, mut f.distance, mut f.hop, mut f.later, mut f.near, shift, mut f.work),
+        ) => settle(
+            into,
+            mut f.distance,
+            mut f.hop,
+            mut f.later,
+            mut f.near,
+            shift,
+            repair,
+            mut f.work,
+        ),
         None => settle(
             f.out,
             mut f.distance,
@@ -236,6 +250,7 @@ fn settle_all(mut f: Field, shift: u64) {
             mut f.later,
             mut f.near,
             shift,
+            repair,
             mut f.work,
         ),
     }
@@ -252,6 +267,7 @@ fn settle(
     mut later: graph.Later,
     mut near: List[u32],
     shift: u64,
+    repair: bool,
     mut work: Work,
 ) {
     loop {
@@ -277,7 +293,8 @@ fn settle(
                     let next = candidate >> shift
                     if next == bucket {
                         list.push(mut near, link.to)
-                    } else if next != old >> shift || old == MAX {
+                    } else if next != old >> shift || old == MAX || repair {
+                        // During repair the old distance can be in this bucket without a queue entry.
                         graph.wait(mut later, link.to, next)
                     }
                 } else if candidate == old && v < hop[link.to] {
@@ -322,44 +339,81 @@ fn look(out: Rows, distance: List[u64], v: u32, mut work: Work) -> Way noalloc {
 /// Only vertices that lose their last cheapest path, or gain a cheaper one, are found again. Past
 /// a quarter of all vertices, the whole field is.
 pub fn repair(mut f: Field, edits: List[Edit]) -> Result[(), graph.GraphError] {
+    if list.len(edits) == 1 {
+        return repair_one(mut f, edits[0])
+    }
     let n = list.len(f.hop)
     for edit in edits {
-        if edit.from >= n {
-            return Error(InvalidVertex(edit.from))
-        }
-        if edit.to >= n {
-            return Error(InvalidVertex(edit.to))
-        }
-        if let Some(cost) = edit.cost {
-            if cost == 0 || cost > MOST {
-                return Error(InvalidCost(cost))
-            }
-        }
+        validate(n, edit)?
     }
-    // Vertices to look at again once the distances that are too low are gone.
+    // Reconsider these vertices once all unsupported distances are gone.
     let mut again: List[u32] = list.new()
-    let only = list.len(edits) == 1 && !option.is_none(f.into)
     let mut pending = false
     for edit in edits {
-        if edit.from == edit.to {
-            continue
-        }
-        let from: u32 = int.truncate(edit.from)
-        let to: u32 = int.truncate(edit.to)
-        let cost: u32 = int.truncate(option.unwrap_or(edit.cost, 0))
-        if change(mut f, from, to, cost, mut again, only) {
-            pending = true
-        }
-        if option.is_none(f.into) && change(mut f, to, from, cost, mut again, false) {
+        if apply(mut f, edit, mut again, false) {
             pending = true
         }
     }
-    if pending && !withdraw(mut f, mut again) {
+    finish(mut f, mut again, pending, false)
+    Ok(())
+}
+
+/// Apply one edit without constructing an edit list. The result is the same as repair with [edit].
+pub fn repair_one(mut f: Field, edit: Edit) -> Result[(), graph.GraphError] {
+    validate(list.len(f.hop), edit)?
+    let mut again: List[u32] = list.new()
+    let single_arc = !option.is_none(f.into)
+    let pending = apply(mut f, edit, mut again, single_arc)
+    if !pending && list.is_empty(again) {
+        return Ok(())
+    }
+    finish(mut f, mut again, pending, single_arc)
+    Ok(())
+}
+
+fn validate(n: u64, edit: Edit) -> Result[(), graph.GraphError] noalloc {
+    if edit.from >= n {
+        return Error(InvalidVertex(edit.from))
+    }
+    if edit.to >= n {
+        return Error(InvalidVertex(edit.to))
+    }
+    if let Some(cost) = edit.cost {
+        if cost == 0 || cost > MOST {
+            return Error(InvalidCost(cost))
+        }
+    }
+    Ok(())
+}
+
+fn apply(mut f: Field, edit: Edit, mut again: List[u32], single_arc: bool) -> bool {
+    if edit.from == edit.to {
+        return false
+    }
+    let from: u32 = int.truncate(edit.from)
+    let to: u32 = int.truncate(edit.to)
+    let cost: u32 = int.truncate(option.unwrap_or(edit.cost, 0))
+    let pending = change(mut f, from, to, cost, mut again, single_arc)
+    if option.is_none(f.into) && change(mut f, to, from, cost, mut again, false) {
+        return true
+    }
+    pending
+}
+
+// A repair can revisit a vertex within a bucket. Bound it to eight distinct distances even
+// when the original graph had much heavier arcs.
+fn repair_shift(f: Field) -> u64 noalloc {
+    order.min(f.shift, 3u64)
+}
+
+fn finish(mut f: Field, mut again: List[u32], pending: bool, single_arc: bool) {
+    if pending && !withdraw(mut f, mut again, single_arc) {
         f.later = graph.later()
         list.clear(mut f.near)
         rebuild(mut f)
-        return Ok(())
+        return
     }
+    let shift = repair_shift(f)
     let mut improved = false
     for v in again {
         if v == f.target {
@@ -368,7 +422,7 @@ pub fn repair(mut f: Field, edits: List[Edit]) -> Result[(), graph.GraphError] {
         let way = look(f.out, f.distance, v, mut f.work)
         if way.cost < f.distance[v] {
             f.distance[v] = way.cost
-            graph.wait(mut f.later, v, way.cost)
+            graph.wait(mut f.later, v, way.cost >> shift)
             improved = true
         }
         if way.cost == f.distance[v] {
@@ -376,37 +430,76 @@ pub fn repair(mut f: Field, edits: List[Edit]) -> Result[(), graph.GraphError] {
         }
     }
     if improved {
-        settle_all(mut f, 0)
+        settle_all(mut f, shift, true)
     }
-    Ok(())
 }
 
-fn change(mut f: Field, from: u32, to: u32, cost: u32, mut again: List[u32], only: bool) -> bool {
+fn change(
+    mut f: Field,
+    from: u32,
+    to: u32,
+    cost: u32,
+    mut again: List[u32],
+    single_arc: bool,
+) -> bool {
     let old = put(mut f.out, from, to, cost, mut f.work.scanned)
-    if let Some(mut into) = f.into {
-        let _ = put(mut into, to, from, cost, mut f.work.scanned)
-    }
     if old == cost {
         return false
     }
+    if let Some(mut into) = f.into {
+        let _ = put(mut into, to, from, cost, mut f.work.scanned)
+    }
     if cost != 0 && (old == 0 || cost < old) {
-        list.push(mut again, from)
-    } else if f.hop[from] == to {
-        // A single directed change starts the withdrawal in its own bucket.
-        if only {
-            f.later.bucket = f.distance[from]
+        if single_arc {
+            improve(mut f, from, to, cost)
+        } else {
+            list.push(mut again, from)
         }
-        graph.wait(mut f.later, from, f.distance[from])
+    } else if f.hop[from] == to {
+        if single_arc {
+            // With one raised or removed arc, a tied alternative still supports the old distance.
+            let way = look(f.out, f.distance, from, mut f.work)
+            if way.cost == f.distance[from] {
+                f.hop[from] = way.hop
+                return false
+            }
+            f.later.bucket = f.distance[from]
+            list.push(mut again, from)
+        } else {
+            graph.wait(mut f.later, from, f.distance[from])
+        }
         return true
     }
     false
 }
 
+fn improve(mut f: Field, from: u32, to: u32, cost: u32) {
+    let rest = f.distance[to]
+    if rest == MAX {
+        return
+    }
+    let next = rest + int.widen(cost)
+    let old = f.distance[from]
+    if next < old {
+        f.distance[from] = next
+        f.hop[from] = to
+        let shift = repair_shift(f)
+        f.later.bucket = next >> shift
+        list.push(mut f.near, from)
+        settle_all(mut f, shift, true)
+    } else if next == old && to < f.hop[from] {
+        f.hop[from] = to
+    }
+}
+
 // Discard the distance of each vertex that no neighbor supports any more. In order of the old
 // distances, the neighbors that could support a vertex are decided before it. False once that is
 // too many.
-fn withdraw(mut f: Field, mut again: List[u32]) -> bool {
+fn withdraw(mut f: Field, mut again: List[u32], single_arc: bool) -> bool {
     let mut left = list.len(f.hop) / 4
+    if single_arc && !discard(mut f, again[0], mut left) {
+        return false
+    }
     while graph.advance(mut f.later, mut f.near, f.distance, 0) {
         let old = f.later.bucket
         for i in 0 .. list.len(f.near) {
@@ -424,20 +517,27 @@ fn withdraw(mut f: Field, mut again: List[u32]) -> bool {
             if way.cost < old {
                 continue
             }
-            if left == 0 {
+            if !discard(mut f, v, mut left) {
                 return false
-            }
-            left -= 1
-            f.work.rebuilt += 1
-            f.distance[v] = MAX
-            f.hop[v] = NONE
-            match f.into {
-                Some(into) => question(into, v, f.distance, f.hop, mut f.later, mut f.work),
-                None => question(f.out, v, f.distance, f.hop, mut f.later, mut f.work),
             }
         }
     }
     f.later.bucket = 0
+    true
+}
+
+fn discard(mut f: Field, v: u32, mut left: u64) -> bool {
+    if left == 0 {
+        return false
+    }
+    left -= 1
+    f.work.rebuilt += 1
+    f.distance[v] = MAX
+    f.hop[v] = NONE
+    match f.into {
+        Some(into) => question(into, v, f.distance, f.hop, mut f.later, mut f.work),
+        None => question(f.out, v, f.distance, f.hop, mut f.later, mut f.work),
+    }
     true
 }
 

@@ -90,6 +90,7 @@ vertex on the way there, while arcs change.
 |---|---|
 | `build(g, target)` | Copies the arcs and finds all distances. Weights must be from 1 to 2^32 - 1, or it returns `InvalidCost`. The cheapest of parallel arcs counts. |
 | `repair(mut f, edits)` | Applies `Edit(from, to, cost)` in order and corrects the field. `Some(cost)` sets the cost of an arc and `None` removes the arc. In an undirected graph, an edit sets both arcs of an edge. An invalid edit changes nothing. |
+| `repair_one(mut f, edit)` | Applies one edit with the same guarantees as `repair` without constructing an edit list. |
 | `retarget(mut f, target)` | Moves the target and finds all distances again. |
 | `distance(f, v)` | The least cost from `v` to the target, or `None` if there is no path. |
 | `next(f, v)` | The lowest neighbor on a cheapest path, or `None` at the target and without a path. |

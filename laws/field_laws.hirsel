@@ -73,6 +73,71 @@ fn matrix_edges(n: u64, both: bool, costs: List[u64]) -> List[graph.Edge] {
 const MOST: u64 = 0xFFFF_FFFF
 
 @test
+fn repaired_single_edits_keep_canonical_hops_until_the_last_path_is_lost() -> Result[(), String] {
+    for cost in [1u64, 127u64, 16383u64, MOST] {
+        let n = 12u64
+        let target = n - 1
+        let mut costs = list.filled(n * n, 0u64)
+        for v in 1u64 .. 4 {
+            costs[v] = 1
+            costs[v * n + target] = cost
+        }
+        costs[4 * n] = 1
+        costs[5 * n + 4] = 1
+        costs[6 * n + 5] = 1
+        let g = fixture(n, Directed, matrix_edges(n, false, costs))
+        let Ok(take mut f) = graph.field.build(g, target) else {
+            return Error("tied field refused")
+        }
+        let before = graph.field.work(f)
+        assert(graph.field.next(f, 0) == Some(1))
+        assert(
+            graph.field.repair_one(mut f, graph.field.Edit(from: 0, to: 1, cost: None)) == Ok(()),
+        )
+        costs[1] = 0
+        assert(matches(f, expected_field(n, costs, target)))
+        assert(graph.field.next(f, 0) == Some(2))
+        let after = graph.field.work(f)
+        assert(after.settled == before.settled && after.rebuilt == before.rebuilt)
+        assert(after.scanned == before.scanned + 4)
+        for edit in [
+            graph.field.Edit(from: 0, to: 2, cost: Some(2)),
+            graph.field.Edit(from: 0, to: 1, cost: Some(1)),
+            graph.field.Edit(from: 0, to: 3, cost: None),
+            graph.field.Edit(from: 0, to: 1, cost: None),
+            graph.field.Edit(from: 0, to: 2, cost: None),
+            graph.field.Edit(from: 0, to: 1, cost: Some(1)),
+            graph.field.Edit(from: 1, to: target, cost: Some(1)),
+        ] {
+            assert(graph.field.repair_one(mut f, edit) == Ok(()))
+            costs[edit.from * n + edit.to] = option.unwrap_or(edit.cost, 0)
+            assert(matches(f, expected_field(n, costs, target)))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn repaired_cost_decreases_reach_vertices_beyond_the_first_bucket() -> Result[(), String] {
+    let n = 12u64
+    let mut costs = list.filled(n * n, 0u64)
+    for v in 0 .. n - 1 {
+        costs[v * n + v + 1] = 5
+    }
+    let g = fixture(n, Directed, matrix_edges(n, false, costs))
+    let Ok(take mut f) = graph.field.build(g, n - 1) else {
+        return Error("path refused")
+    }
+    for cost in [4u64, 3u64, 2u64, 1u64, 5u64] {
+        let edit = graph.field.Edit(from: n - 2, to: n - 1, cost: Some(cost))
+        assert(graph.field.repair_one(mut f, edit) == Ok(()))
+        costs[edit.from * n + edit.to] = cost
+        assert(matches(f, expected_field(n, costs, n - 1)))
+    }
+    Ok(())
+}
+
+@test
 fn repaired_fields_match_full_relaxation() -> Result[(), String] {
     let mut seed = 2718u64
     for round in 0u64 .. 4000 {
@@ -291,7 +356,10 @@ fn refused_edits_leave_the_field_and_work_counts_what_was_lost() -> Result[(), S
         (graph.field.Edit(from: 0, to: 1, cost: Some(0)), graph.InvalidCost(0)),
         (graph.field.Edit(from: 0, to: 1, cost: Some(MOST + 1)), graph.InvalidCost(MOST + 1)),
     ] {
+        let before = graph.field.work(f)
+        assert(graph.field.repair_one(mut f, bad) == Error(error))
         assert(graph.field.repair(mut f, [good, bad]) == Error(error))
+        assert(graph.field.work(f) == before)
         assert(graph.field.distance(f, 7) == Some(7) && graph.field.next(f, 7) == Some(6))
     }
     // Only vertex 7 loses its path.
