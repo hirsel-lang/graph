@@ -1,7 +1,7 @@
 pkg_v1.Package(
     name: "hirsel.ai/graph",
     version: "1.2.0",
-    min_hirsel: "0.5.0",
+    min_hirsel: "0.6.0",
     description: Some("Bounded deterministic directed and undirected graph algorithms."),
     topics: Some(["graph", "algorithms", "topological-sort", "scc", "shortest-path"]),
     charge: ChargeV1,
